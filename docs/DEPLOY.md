@@ -32,7 +32,7 @@
 
    ```bash
    # 在 PythonAnywhere 的 Bash 控制台里执行
-   git clone https://gitee.com/<你的用户名>/booking-system.git
+   git clone https://gitee.com/shi-yuanxiang/booking-system.git
    cd booking-system
    ```
 

@@ -1,7 +1,14 @@
 # 自习室 / 实验室预约系统
 
+[![GitHub](https://img.shields.io/badge/GitHub-UwithCf%2Fbooking--system-181717?logo=github)](https://github.com/UwithCf/booking-system)
+[![Gitee](https://img.shields.io/badge/Gitee-shi--yuanxiang%2Fbooking--system-C71D23?logo=gitee)](https://gitee.com/shi-yuanxiang/booking-system)
+[![Tests](https://img.shields.io/badge/tests-34%20passed-brightgreen)](tests/)
+
 一个**真的能用**的校园预约系统。Flask + SQLite，零外部依赖，可在
 PythonAnywhere 免费额度内运行。
+
+- GitHub 仓库：<https://github.com/UwithCf/booking-system>
+- Gitee 仓库：<https://gitee.com/shi-yuanxiang/booking-system>
 
 ## 为什么值得看
 
