@@ -1,0 +1,361 @@
+"""预约核心逻辑：抢号、取消、超时释放。
+
+并发模型
+--------
+这里**没有使用任何应用层锁**，因为 Flask 在 PythonAnywhere 上是多进程
+（甚至多机），进程内的 `threading.Lock` 根本管不到另一个进程。
+唯一可靠的同步点是数据库。
+
+抢号用一条「条件更新」完成判断和写入：
+
+    UPDATE slot SET booked_count = booked_count + 1
+     WHERE id = ? AND closed = 0
+       AND booked_count < (SELECT capacity FROM room WHERE id = slot.room_id)
+
+SQLite 保证单条 UPDATE 的原子性，`rowcount == 0` 就是抢失败。
+这样即使 100 个请求同时抢 1 个座位，也只有一个能拿到。
+
+反面写法（不要改回这样）：
+
+    if slot["booked_count"] < room["capacity"]:      # 读到未满
+        conn.execute("UPDATE slot SET booked_count = ...")  # 两个请求都走到这里
+
+两个请求都在判断后、写入前通过，结果超卖。这是典型的 check-then-act
+竞态，在单线程测试里看不出来，一压测就现形。
+"""
+
+from __future__ import annotations
+
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+from ..db import transaction
+
+# 预约有效期：创建后多久未签到自动释放。放在这里而不是配置里，
+# 是因为测试要能直接改它；通过 `release_expired(grace_minutes=...)` 传参。
+DEFAULT_HOLD_MINUTES = 30
+
+# 能提前多少天预约。限制是为了避免有人把未来一整年的时段全占掉。
+MAX_ADVANCE_DAYS = 7
+
+_PERIOD_LABEL_FMT = "{:02d}:00-{:02d}:00"
+
+
+class BookingError(Exception):
+    """业务规则拒绝，`code` 供 API 层转成机器可读的错误码。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class BookingResult:
+    code: str
+    booking_id: int
+    room_name: str
+    day: str
+    period: int
+
+    @property
+    def period_label(self) -> str:
+        return _PERIOD_LABEL_FMT.format(self.period, self.period + 1)
+
+
+def _today() -> date:
+    return date.today()
+
+
+def ensure_slots(conn: sqlite3.Connection, room_id: int, day: str) -> int:
+    """为某房间某天补齐时段行，返回补齐的数量。
+
+    时段行必须是「先存在后争抢」，否则 UPDATE 无从下手。用
+    `INSERT OR IGNORE` 保证并发补齐时不会互相冲突，也不会重复插入。
+    已存在的行（可能已经有人预约）保持原样。
+    """
+    room = conn.execute(
+        "SELECT open_period, close_period FROM room WHERE id = ? AND active = 1",
+        (room_id,),
+    ).fetchone()
+    if room is None:
+        raise BookingError("room_not_found", "房间不存在或已停用")
+
+    periods = range(room["open_period"], room["close_period"])
+    before = conn.total_changes
+    conn.executemany(
+        "INSERT OR IGNORE INTO slot (room_id, day, period) VALUES (?, ?, ?)",
+        [(room_id, day, p) for p in periods],
+    )
+    return conn.total_changes - before
+
+
+def _parse_day(day: str) -> date:
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        raise BookingError("bad_day", "日期格式必须是 YYYY-MM-DD") from None
+
+
+def validate_day(day: str) -> date:
+    """校验日期是否落在允许预约的窗口内。"""
+    parsed = _parse_day(day)
+    today = _today()
+    if parsed < today:
+        raise BookingError("past_day", "不能预约过去的日期")
+    if (parsed - today).days > MAX_ADVANCE_DAYS:
+        raise BookingError(
+            "too_far", f"最多只能提前 {MAX_ADVANCE_DAYS} 天预约"
+        )
+    return parsed
+
+
+def book(
+    conn: sqlite3.Connection,
+    user_id: int,
+    room_id: int,
+    day: str,
+    period: int,
+    *,
+    now: datetime | None = None,
+) -> BookingResult:
+    """抢一个时段。
+
+    失败时抛 `BookingError`，由 API 层转成 4xx。成功返回 `BookingResult`。
+    """
+    now = now or datetime.now()
+    validate_day(day)
+
+    # 过去或正在进行中的时段不允许预约。用 now 而不是 date.today()，
+    # 这样测试可以注入固定时间。
+    if datetime.strptime(day, "%Y-%m-%d").date() == now.date() and period <= now.hour:
+        raise BookingError("past_period", "该时段已经开始，无法预约")
+
+    with transaction(conn):
+        ensure_slots(conn, room_id, day)
+
+        slot = conn.execute(
+            "SELECT id, booked_count, closed FROM slot WHERE room_id = ? AND day = ? AND period = ?",
+            (room_id, day, period),
+        ).fetchone()
+        if slot is None:
+            # 时段不在营业范围内（ensure_slots 只补齐营业时段）
+            raise BookingError("no_such_slot", "该时段不在开放时间内")
+        if slot["closed"]:
+            raise BookingError("slot_closed", "该时段已关闭")
+
+        # --- 唯一的并发正确性保证点 ---
+        cur = conn.execute(
+            """
+            UPDATE slot
+               SET booked_count = booked_count + 1
+             WHERE id = ?
+               AND closed = 0
+               AND booked_count < (SELECT capacity FROM room WHERE id = slot.room_id)
+            """,
+            (slot["id"],),
+        )
+        if cur.rowcount == 0:
+            # 没有行被更新，说明条件不成立：已满
+            raise BookingError("slot_full", "该时段已约满")
+
+        code = _unique_code(conn)
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO booking (code, user_id, slot_id, room_id, day, period)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (code, user_id, slot["id"], room_id, day, period),
+            )
+        except sqlite3.IntegrityError:
+            # 唯一索引 uq_booking_user_slot_active 拦住了「同一时段两个房间」。
+            # 必须回滚刚才的计数自增，否则名额被白白扣掉。
+            conn.execute(
+                "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ?",
+                (slot["id"],),
+            )
+            raise BookingError(
+                "duplicate_period", "你在该时段已有预约，请先取消"
+            ) from None
+
+        room = conn.execute(
+            "SELECT name FROM room WHERE id = ?", (room_id,)
+        ).fetchone()
+        return BookingResult(
+            code=code,
+            booking_id=cur.lastrowid,
+            room_name=room["name"],
+            day=day,
+            period=period,
+        )
+
+
+def _unique_code(conn: sqlite3.Connection) -> str:
+    """生成取书短码。
+
+    随机 6 位而非顺序号：顺序号可以被猜到别人的预约。
+    碰撞时重试，上限 10 次后放弃（概率上几乎不可能发生）。
+    """
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉易混的 I O 0 1
+    for _ in range(10):
+        code = "".join(secrets.choice(alphabet) for _ in range(6))
+        exists = conn.execute(
+            "SELECT 1 FROM booking WHERE code = ?", (code,)
+        ).fetchone()
+        if exists is None:
+            return code
+    raise BookingError("code_exhausted", "系统繁忙，请重试")
+
+
+def cancel(
+    conn: sqlite3.Connection, user_id: int, booking_id: int
+) -> str:
+    """取消预约并归还名额，返回被取消的预约码。"""
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT id, code, slot_id, status FROM booking WHERE id = ? AND user_id = ?",
+            (booking_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise BookingError("not_found", "预约不存在")
+        if row["status"] != "confirmed":
+            raise BookingError("not_cancellable", "该预约已不可取消")
+
+        conn.execute(
+            "UPDATE booking SET status = 'cancelled', closed_at = datetime('now'), "
+            "close_reason = 'user_cancelled' WHERE id = ?",
+            (row["id"],),
+        )
+        conn.execute(
+            "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ? AND booked_count > 0",
+            (row["slot_id"],),
+        )
+        return row["code"]
+
+
+def release_expired(
+    conn: sqlite3.Connection, grace_minutes: int = DEFAULT_HOLD_MINUTES
+) -> int:
+    """释放超过未签到的预约，返回释放数量。
+
+    这个函数需要被定时调用（cron），否则名额永远被占着。
+    PythonAnywhere 免费版支持每天一次的定时任务，见 docs/DEPLOY.md。
+    """
+    limit = f"-{grace_minutes} minutes"
+    with transaction(conn):
+        rows = conn.execute(
+            """
+            SELECT id, slot_id FROM booking
+             WHERE status = 'confirmed'
+               AND checked_in_at IS NULL
+               AND created_at < datetime('now', ?)
+            """,
+            (limit,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE booking SET status = 'released', closed_at = datetime('now'), "
+                "close_reason = 'no_checkin' WHERE id = ?",
+                (row["id"],),
+            )
+            conn.execute(
+                "UPDATE slot SET booked_count = booked_count - 1 "
+                "WHERE id = ? AND booked_count > 0",
+                (row["slot_id"],),
+            )
+        return len(rows)
+
+
+def check_in(
+    conn: sqlite3.Connection, user_id: int, booking_id: int, *,
+    now: datetime | None = None,
+) -> str:
+    """签到。只允许在时段开始前后一定窗口内签到。"""
+    now = now or datetime.now()
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT id, code, day, period, status, checked_in_at FROM booking "
+            "WHERE id = ? AND user_id = ?",
+            (booking_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise BookingError("not_found", "预约不存在")
+        if row["status"] != "confirmed":
+            raise BookingError("not_checkinable", "该预约状态不可签到")
+        if row["checked_in_at"]:
+            raise BookingError("already_checked_in", "已签到")
+
+        start = datetime.strptime(row["day"], "%Y-%m-%d").replace(hour=row["period"])
+        # 允许提前 15 分钟到迟到 15 分钟
+        if now < start - timedelta(minutes=15):
+            raise BookingError("too_early", "还没到签到时间")
+        if now > start + timedelta(minutes=15):
+            raise BookingError("too_late", "已超过签到时间，预约将自动释放")
+
+        conn.execute(
+            "UPDATE booking SET checked_in_at = datetime('now') WHERE id = ?",
+            (row["id"],),
+        )
+        return row["code"]
+
+
+def list_user_bookings(
+    conn: sqlite3.Connection, user_id: int, *, include_closed: bool = False
+) -> list[dict]:
+    sql = """
+        SELECT b.id, b.code, b.day, b.period, b.status, b.created_at,
+               b.checked_in_at, r.name AS room_name, r.building
+          FROM booking b JOIN room r ON r.id = b.room_id
+         WHERE b.user_id = ?
+    """
+    params: list[object] = [user_id]
+    if not include_closed:
+        sql += " AND b.status = 'confirmed'"
+    sql += " ORDER BY b.day DESC, b.period DESC"
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def availability(
+    conn: sqlite3.Connection, day: str
+) -> list[dict]:
+    """某天所有房间的时段占用情况，供前端排布网格。"""
+    validate_day(day)
+    rooms = conn.execute(
+        "SELECT id, name, building, capacity, kind, open_period, close_period "
+        "FROM room WHERE active = 1 ORDER BY kind, name"
+    ).fetchall()
+    result = []
+    for room in rooms:
+        slots = conn.execute(
+            "SELECT period, booked_count, closed FROM slot WHERE room_id = ? AND day = ?",
+            (room["id"], day),
+        ).fetchall()
+        used = {s["period"]: (s["booked_count"], s["closed"]) for s in slots}
+        cells = []
+        for period in range(room["open_period"], room["close_period"]):
+            booked, closed = used.get(period, (0, 0))
+            cells.append(
+                {
+                    "period": period,
+                    "label": _PERIOD_LABEL_FMT.format(period, period + 1),
+                    "booked": booked,
+                    "capacity": room["capacity"],
+                    "closed": bool(closed),
+                    "full": booked >= room["capacity"],
+                }
+            )
+        result.append(
+            {
+                "room_id": room["id"],
+                "name": room["name"],
+                "building": room["building"],
+                "kind": room["kind"],
+                "capacity": room["capacity"],
+                "slots": cells,
+            }
+        )
+    return result
+

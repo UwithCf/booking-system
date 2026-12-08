@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>自习室 / 实验室预约</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <h1>预约系统</h1>
+    <div id="userbox" class="userbox"></div>
+  </header>
+
+  <main>
+    <!-- 登录 / 注册 -->
+    <section id="auth-view" class="card hidden">
+      <div class="tabs">
+        <button class="tab active" data-tab="login">登录</button>
+        <button class="tab" data-tab="register">注册</button>
+      </div>
+
+      <form id="login-form" class="form">
+        <label>学号<input name="student_no" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit" class="primary">登录</button>
+      </form>
+
+      <form id="register-form" class="form hidden">
+        <label>学号<input name="student_no" autocomplete="username" required></label>
+        <label>姓名<input name="name" required></label>
+        <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" required></label>
+        <button type="submit" class="primary">注册</button>
+      </form>
+    </section>
+
+    <!-- 主界面 -->
+    <section id="main-view" class="hidden">
+      <div class="card">
+        <div class="daybar">
+          <label for="day-select">选择日期</label>
+          <select id="day-select"></select>
+          <button id="refresh-btn" class="ghost">刷新</button>
+        </div>
+        <div id="grid" class="grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>我的预约</h2>
+        <div id="my-bookings" class="bookings"></div>
+        <label class="inline">
+          <input type="checkbox" id="show-all"> 显示历史记录
+        </label>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

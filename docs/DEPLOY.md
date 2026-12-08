@@ -1,0 +1,161 @@
+# 部署指南
+
+本项目的部署目标是**不花钱、不绑卡**。已验证的可行方案是 PythonAnywhere
+免费版；其他平台附在最后供参考。
+
+---
+
+## 方案 A：PythonAnywhere 免费版（推荐，已验证可达）
+
+### 为什么选它
+
+- 免费额度**不需要信用卡**（Render 免费实例会强制弹 Add Card，已被排除）
+- 原生支持 **WSGI**，Flask 直接跑，不需要 ASGI 适配层
+- 提供持久化磁盘，SQLite 文件可以直接放上去
+- 附带一个 `用户名.pythonanywhere.com` 的公网域名
+
+### 限制（必须知道）
+
+| 限制 | 影响 | 应对 |
+|---|---|---|
+| 每天一次定时任务 | 超时预约最长占位 24 小时 | 见下方「定时释放」，或接受该缺陷 |
+| 3 个月无登录会停用 | 网站下线 | 每 3 个月登录一次网页点一下 |
+| 出站网络白名单 | 调外部 API 会失败 | 本项目不调外部 API，无影响 |
+| 单文件存储 512MB | 长期使用可能不够 | 定期清理历史预约 |
+
+### 步骤
+
+1. **注册**：打开 <https://www.pythonanywhere.com/registration/register/beginner/>，
+   选免费 Beginner 账号，用邮箱注册（不需要信用卡）。
+
+2. **上传代码**。最省事的方式是用 Git：
+
+   ```bash
+   # 在 PythonAnywhere 的 Bash 控制台里执行
+   git clone https://gitee.com/<你的用户名>/booking-system.git
+   cd booking-system
+   ```
+
+   如果仓库是私有的，需要先在 Gitee 生成访问令牌，或用「Files」页面上传 zip。
+
+3. **创建虚拟环境并装依赖**：
+
+   ```bash
+   mkvirtualenv --python=/usr/bin/python3.10 booking-env
+   pip install -r requirements.txt
+   ```
+
+4. **初始化数据库**：
+
+   ```bash
+   python scripts/seed.py
+   ```
+
+   这会建表、插入示例房间、创建管理员 `admin / admin12345`。
+
+5. **配置 Web App**：
+
+   - 打开 **Web** 标签页 → **Add a new web app**
+   - 选 **Manual configuration**（不要选 Flask 模板，它会生成一个我们不认识的骨架）
+   - Python 版本选 **3.10**
+   - 在 **Code** 区域，把 `Source code` 设成项目目录，例如 `/home/你的用户名/booking-system`
+   - 在 **Virtualenv** 填 `/home/你的用户名/.virtualenvs/booking-env`
+
+6. **修改 WSGI 配置文件**。点 Web 页面里的 `WSGI configuration file` 链接，
+   把内容**整个替换**成：
+
+   ```python
+   import sys
+   path = '/home/你的用户名/booking-system'
+   if path not in sys.path:
+       sys.path.insert(0, path)
+
+   from app import create_app
+   application = create_app()
+   ```
+
+7. **设置环境变量**（重要）。在 Web 页面的 **Environment variables** 区域加：
+
+   | 变量 | 值 | 说明 |
+   |---|---|---|
+   | `BOOKING_SECRET` | 一串随机字符 | 会话签名密钥。**必须设置**，否则每次重启都会让所有人掉线 |
+   | `BOOKING_DB` | `/home/你的用户名/booking-system/instance/booking.sqlite3` | 数据库绝对路径 |
+   | `BOOKING_COOKIE_SECURE` | `1` | HTTPS 下必须为 1，否则 cookie 有被劫持风险 |
+
+   生成密钥的方法（在 Bash 控制台）：
+
+   ```bash
+   python -c "import secrets; print(secrets.token_hex(32))"
+   ```
+
+8. **Reload**，然后访问 `https://你的用户名.pythonanywhere.com`。
+
+9. **立刻修改管理员密码**：登录 `admin / admin12345` 后调用改密接口，或用
+   下方「安全清单」里的方式。
+
+### 定时释放超时预约
+
+**Tasks** 标签页 → 新建任务，命令填：
+
+```
+/home/你的用户名/.virtualenvs/booking-env/bin/python /home/你的用户名/booking-system/scripts/release_expired.py
+```
+
+免费版只能设成每天一次。选一个低峰时间（比如凌晨 3 点）。
+
+---
+
+## 方案 B：本地运行（开发用）
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+pip install -r requirements-dev.txt
+python scripts/seed.py
+python run.py
+```
+
+打开 <http://127.0.0.1:5000>。
+
+跑测试：
+
+```bash
+python -m pytest tests/ -v
+python tools/mutation_check.py     # 验证并发测试是否真的有效
+```
+
+---
+
+## 方案 C：其他平台（未逐一验证）
+
+| 平台 | 免绑卡 | 备注 |
+|---|---|---|
+| Render | ❌ 强制绑卡 | 即使选 $0 免费实例也会弹 Add Card |
+| Railway | ❌ 需绑卡 | 同上 |
+| Fly.io | ❌ 需绑卡 | 同上 |
+| Koyeb | 未知 | 未验证 |
+| Vercel | ❌ | Serverless 无持久磁盘，SQLite 无法使用 |
+
+**本项目用 SQLite，必须要有持久磁盘**，这一条直接排除了所有 Serverless 平台。
+
+---
+
+## 安全清单（上线前逐项确认）
+
+- [ ] `BOOKING_SECRET` 已设为随机值，且没有提交到代码仓库
+- [ ] `BOOKING_COOKIE_SECURE=1`（HTTPS 环境下）
+- [ ] 管理员密码已从默认的 `admin12345` 改掉
+- [ ] `instance/` 目录不在 Web 可访问路径下（Flask 默认已隔离）
+- [ ] 数据库文件权限为 600（`chmod 600 instance/booking.sqlite3`）
+- [ ] 已确认 `.gitignore` 排除了 `instance/`，数据库不会进仓库
+
+---
+
+## 已知限制
+
+1. **单机 SQLite**：数据库和 Web 进程必须在同一台机器。想水平扩展必须换
+   PostgreSQL，把 `app/db.py` 的连接层抽象掉即可（schema 基本兼容）。
+2. **无邮件/短信通知**：没有邮件服务器，预约提醒只能靠用户自己看页面。
+3. **无验证码**：注册接口理论上可被脚本批量调用。若真有滥用，需要加
+   IP 频率限制（`flask-limiter`）或邀请码。
+4. **超时释放依赖定时任务**：PythonAnywhere 免费版每天一次，见上文。

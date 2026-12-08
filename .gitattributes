@@ -1,0 +1,10 @@
+# 统一换行符，避免 Windows 上出现 LF/CRLF 警告与差异噪音
+* text=auto eol=lf
+
+# 数据库是二进制，不做换行转换
+*.sqlite3 binary
+*.sqlite3-wal binary
+*.sqlite3-shm binary
+
+# 测试快照若将来加入
+*.png binary

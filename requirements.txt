@@ -1,0 +1,4 @@
+Flask>=3.0
+# 仅此一项直接依赖。密码哈希用 werkzeug（Flask 自带），
+# 数据库用标准库 sqlite3，测试用 pytest（见 requirements-dev.txt）。
+# 依赖越少，PythonAnywhere 上装包越快、越不容易冲突。

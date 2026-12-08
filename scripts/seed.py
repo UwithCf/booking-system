@@ -1,0 +1,78 @@
+"""初始化数据库并写入示例数据。
+
+用法：
+    python scripts/seed.py              # 建表 + 示例房间 + 管理员账号
+    python scripts/seed.py --no-admin   # 不建管理员
+
+管理员默认账号 admin / admin12345，**上线后必须立刻改密码**。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from app.db import connect, init_db  # noqa: E402
+from app.services.auth import AuthError, register  # noqa: E402
+
+DEFAULT_DB = _ROOT / "instance" / "booking.sqlite3"
+
+ROOMS = [
+    # (name, building, capacity, kind, open, close, note)
+    ("A101 自习室", "一教", 30, "study", 8, 22, "配有插座"),
+    ("A102 自习室", "一教", 24, "study", 8, 22, ""),
+    ("B201 研讨间", "二教", 1, "study", 9, 21, "需整间预约"),
+    ("实验楼 302", "实验楼", 1, "lab", 8, 18, "需穿实验服"),
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="初始化预约系统数据库")
+    parser.add_argument("--db", default=str(DEFAULT_DB), help="数据库路径")
+    parser.add_argument("--no-admin", action="store_true", help="不创建管理员账号")
+    args = parser.parse_args()
+
+    db_path = Path(args.db)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    init_db(db_path)
+    print(f"数据库已初始化: {db_path}")
+
+    conn = connect(db_path)
+    try:
+        added = 0
+        with conn:
+            for name, building, cap, kind, op, cl, note in ROOMS:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO room "
+                    "(name, building, capacity, kind, open_period, close_period, note) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (name, building, cap, kind, op, cl, note),
+                )
+                added += cur.rowcount
+        print(f"房间: 新增 {added} 个，现有 {conn.execute('SELECT COUNT(*) c FROM room').fetchone()['c']} 个")
+
+        if not args.no_admin:
+            exists = conn.execute(
+                'SELECT 1 FROM "user" WHERE role = ?', ("admin",)
+            ).fetchone()
+            if exists:
+                print("管理员已存在，跳过创建")
+            else:
+                try:
+                    register(conn, "admin", "系统管理员", "admin12345", role="admin")
+                    print("管理员已创建: 学号 admin / 密码 admin12345")
+                    print("  ⚠ 上线后请立即修改这个密码")
+                except AuthError as exc:
+                    print(f"创建管理员失败: {exc.message}")
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
