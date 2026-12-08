@@ -52,6 +52,39 @@
           <input type="checkbox" id="show-all"> 显示历史记录
         </label>
       </div>
+
+      <!-- 管理员区域：仅 is_admin 用户可见 -->
+      <div class="card hidden" id="admin-card">
+        <h2>管理</h2>
+        <div id="admin-stats" class="stats"></div>
+
+        <form id="room-form" class="form room-form">
+          <h3>新建房间</h3>
+          <div class="row2">
+            <label>名称<input name="name" required placeholder="A103 自习室"></label>
+            <label>楼栋<input name="building" placeholder="一教"></label>
+          </div>
+          <div class="row2">
+            <label>容纳人数<input name="capacity" type="number" min="1" value="1" required></label>
+            <label>类型
+              <select name="kind">
+                <option value="study">自习室</option>
+                <option value="lab">实验室</option>
+              </select>
+            </label>
+          </div>
+          <div class="row2">
+            <label>开放时段（起）<input name="open_period" type="number" min="0" max="23" value="8" required></label>
+            <label>开放时段（止）<input name="close_period" type="number" min="1" max="24" value="22" required></label>
+          </div>
+          <label>备注<input name="note" placeholder="可选"></label>
+          <button type="submit" class="primary">创建</button>
+        </form>
+
+        <div class="admin-actions">
+          <button id="release-btn" class="ghost">立即释放超时预约</button>
+        </div>
+      </div>
     </section>
   </main>
 

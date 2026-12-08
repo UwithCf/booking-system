@@ -71,7 +71,7 @@ def _register_error_handlers(app: Flask) -> None:
     @app.errorhandler(BookingError)
     def _booking_error(exc: BookingError):
         status = 404 if exc.code in {"not_found", "room_not_found", "no_such_slot"} else 409
-        if exc.code in {"bad_day", "past_day", "too_far", "past_period"}:
+        if exc.code in {"bad_day", "past_day", "too_far", "past_period", "bad_request"}:
             status = 400
         return jsonify({"ok": False, "code": exc.code, "error": exc.message}), status
 

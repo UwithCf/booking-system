@@ -26,6 +26,23 @@ def _json_body() -> dict:
     return request.get_json(silent=True) or {}
 
 
+def _as_int(value, label: str, *, minimum: int, maximum: int) -> int:
+    """把前端来的值转成受限整数。
+
+    前端 `<input type="number">` 并不能保证值合法（用户可以改 DOM、也可以直接
+    调接口），所以所有数值参数都必须在服务端校验一遍。
+    """
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise booking_svc.BookingError("bad_request", f"{label}必须是整数") from None
+    if not minimum <= parsed <= maximum:
+        raise booking_svc.BookingError(
+            "bad_request", f"{label}必须在 {minimum} 到 {maximum} 之间"
+        )
+    return parsed
+
+
 _MISSING = object()
 
 
@@ -199,19 +216,35 @@ def check_in(booking_id: int):
 @admin_required
 def create_room():
     body = _json_body()
+    name = str(body.get("name", "")).strip()
+    if not name:
+        raise booking_svc.BookingError("bad_request", "房间名称不能为空")
+    if len(name) > 60:
+        raise booking_svc.BookingError("bad_request", "房间名称过长（最多 60 字）")
+
+    capacity = _as_int(body.get("capacity", 1), "容纳人数", minimum=1, maximum=200)
+    open_period = _as_int(body.get("open_period", 8), "开放起始时段", minimum=0, maximum=23)
+    close_period = _as_int(body.get("close_period", 22), "开放结束时段", minimum=1, maximum=24)
+    if close_period <= open_period:
+        raise booking_svc.BookingError("bad_request", "结束时段必须晚于起始时段")
+
+    kind = str(body.get("kind", "study"))
+    if kind not in {"study", "lab"}:
+        raise booking_svc.BookingError("bad_request", "房间类型只能是 study 或 lab")
+
     db = get_db()
     with db:  # 单条语句无需显式事务
         cur = db.execute(
             "INSERT INTO room (name, building, capacity, kind, open_period, close_period, note) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                body.get("name", "").strip(),
-                body.get("building", "").strip(),
-                int(body.get("capacity", 1)),
-                body.get("kind", "study"),
-                int(body.get("open_period", 8)),
-                int(body.get("close_period", 22)),
-                body.get("note", ""),
+                name,
+                str(body.get("building", "")).strip(),
+                capacity,
+                kind,
+                open_period,
+                close_period,
+                str(body.get("note", "")),
             ),
         )
     return _ok({"id": cur.lastrowid}), 201
@@ -222,11 +255,15 @@ def create_room():
 def close_slots():
     """关闭某房间某天（维修 / 节假日）。"""
     body = _json_body()
+    room_id = _as_int(body.get("room_id"), "房间编号", minimum=1, maximum=10**9)
+    day = str(body.get("day", ""))
+    booking_svc.validate_day(day)  # 非法日期在写库前就拦掉
+
     db = get_db()
     with db:
         db.execute(
             "UPDATE slot SET closed = 1 WHERE room_id = ? AND day = ?",
-            (int(body.get("room_id")), body.get("day", "")),
+            (room_id, day),
         )
     return _ok()
 

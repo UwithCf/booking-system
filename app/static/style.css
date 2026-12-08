@@ -152,7 +152,24 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 1
 .toast.error { background: var(--bad); }
 .toast.ok { background: var(--ok); }
 
+/* 管理区 */
+.stats { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 16px; }
+.stats .stat { display: flex; flex-direction: column; }
+.stats .num { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stats .lbl { font-size: 12px; color: var(--muted); }
+
+.room-form { max-width: none; border-top: 1px solid var(--line); padding-top: 14px; }
+.room-form h3 { font-size: 13px; margin: 0; color: var(--muted); font-weight: 600; }
+.room-form .row2 { display: flex; gap: 12px; }
+.room-form .row2 label { flex: 1; }
+.room-form select {
+  padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px;
+  font-size: 14px; color: var(--ink); background: #fff;
+}
+.admin-actions { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; }
+
 @media (max-width: 640px) {
   .slot { min-width: 0; flex: 1 1 calc(50% - 6px); }
   .booking { flex-direction: column; align-items: flex-start; }
+  .room-form .row2 { flex-direction: column; }
 }

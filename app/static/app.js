@@ -233,13 +233,74 @@ async function refresh() {
   renderBookings();
 }
 
+// ---------------------------------------------------------------- 管理
+
+async function refreshAdmin() {
+  if (!state.user?.is_admin) return;
+  try {
+    const stats = await api('GET', '/api/admin/stats');
+    const box = $('#admin-stats');
+    box.replaceChildren();
+    const items = [
+      ['有效预约', stats.active_bookings],
+      ['累计预约', stats.total_bookings],
+      ['注册用户', stats.users],
+      ['房间数', stats.rooms],
+    ];
+    for (const [label, value] of items) {
+      const wrap = el('div', 'stat');
+      wrap.append(el('span', 'num', String(value)));
+      wrap.append(el('span', 'lbl', label));
+      box.append(wrap);
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderAdminVisibility() {
+  $('#admin-card').classList.toggle('hidden', !state.user?.is_admin);
+}
+
+function bindAdmin() {
+  $('#room-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.target).entries());
+    try {
+      await api('POST', '/api/admin/rooms', data);
+      toast('房间已创建', 'ok');
+      e.target.reset();
+      await refresh();
+      await refreshAdmin();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#release-btn').addEventListener('click', async () => {
+    try {
+      const res = await api('POST', '/api/admin/release-expired');
+      toast(`已释放 ${res.released} 条超时预约`, 'ok');
+      await refresh();
+      await refreshAdmin();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+
 function boot() {
   renderUser();
   const loggedIn = Boolean(state.user);
   $('#auth-view').classList.toggle('hidden', loggedIn);
   $('#main-view').classList.toggle('hidden', !loggedIn);
+  renderAdminVisibility();
   if (loggedIn) {
-    loadDays().then(refresh).catch((err) => toast(err.message, 'error'));
+    loadDays()
+      .then(refresh)
+      .then(refreshAdmin)
+      .catch((err) => toast(err.message, 'error'));
   }
 }
 
@@ -294,6 +355,7 @@ function bindForms() {
 async function init() {
   bindTabs();
   bindForms();
+  bindAdmin();
 
   $('#day-select').addEventListener('change', (e) => {
     state.day = e.target.value;
