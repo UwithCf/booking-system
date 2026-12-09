@@ -43,6 +43,21 @@ jobs:
             python -m pytest tests/test_concurrency.py -q || exit 1
           done
 
+  # 端到端单独一个 job：它起真实 WSGI 服务器打真实 HTTP，能抓到单元测试
+  # 抓不到的东西（中文转义、响应头、会话 cookie）。脚本自带临时库和随机
+  # 端口，不依赖外部环境，也不会污染任何数据。
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: End-to-end check
+        run: python tools/e2e_check.py
+
   # 静态检查单独一个 job：它失败时不该让测试结果也显示成失败，
   # 两者是不同性质的问题，分开更易读。
   lint:

@@ -69,6 +69,18 @@ def _today() -> date:
     return date.today()
 
 
+def _now_text() -> str:
+    """当前时刻的本地时间字符串，格式与 SQLite 的 `datetime('now')` 一致。
+
+    为什么不能直接用 SQL 里的 `datetime('now')`：那是 **UTC**，而
+    `day` / `period` 表达的是**本地时间**。两者混用会在中国时区差 8 小时。
+    目前 `created_at` 这类字段只用于展示所以没暴露问题，但只要哪天拿它
+    和 `day`/`period` 算差值，就会得到离谱的结果。统一由 Python 写本地
+    时间，语义只有一种。
+    """
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def ensure_slots(conn: sqlite3.Connection, room_id: int, day: str) -> int:
     """为某房间某天补齐时段行，返回补齐的数量。
 
@@ -225,9 +237,9 @@ def cancel(
             raise BookingError("not_cancellable", "该预约已不可取消")
 
         conn.execute(
-            "UPDATE booking SET status = 'cancelled', closed_at = datetime('now'), "
+            "UPDATE booking SET status = 'cancelled', closed_at = ?, "
             "close_reason = 'user_cancelled' WHERE id = ?",
-            (row["id"],),
+            (_now_text(), row["id"]),
         )
         conn.execute(
             "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ? AND booked_count > 0",
@@ -237,36 +249,68 @@ def cancel(
 
 
 def release_expired(
-    conn: sqlite3.Connection, grace_minutes: int = DEFAULT_HOLD_MINUTES
+    conn: sqlite3.Connection,
+    grace_minutes: int = DEFAULT_HOLD_MINUTES,
+    *,
+    now: datetime | None = None,
 ) -> int:
-    """释放超过未签到的预约，返回释放数量。
+    """释放「时段已开始但没签到」的预约，返回释放数量。
 
     这个函数需要被定时调用（cron），否则名额永远被占着。
     PythonAnywhere 免费版支持每天一次的定时任务，见 docs/DEPLOY.md。
+
+    判断依据是**时段开始时间**，不是预约的创建时间。这一点极其重要：
+    以前按 `created_at < now - 30min` 判断，导致用户今天约明天的位置后，
+    30 分钟后定时任务就把它释放了 —— 预约等于无效。用户第二天到门口
+    才发现位置没了，而这中间没有任何提示。判断依据改成时段开始时间后，
+    明天的预约要等到明天那个时段开始 30 分钟后才可能被释放。
+
+    比较放在 Python 里做而不是写进 SQL，是因为 SQLite 的 `datetime('now')`
+    是 **UTC**，而 `day`/`period` 表达的是**本地时间**。两者混在一个
+    SQL 条件里，在中国时区会差 8 小时，释放时机完全错位。
     """
-    limit = f"-{grace_minutes} minutes"
+
+    now = now or datetime.now()
+    # 先粗筛：只取「日期不晚于今天」的待签到预约。明天的预约永远不该
+    # 在这个阶段被考虑，一条 SQL 就排除了，不用逐条算时间。
+    rows = conn.execute(
+        """
+        SELECT id, slot_id, day, period FROM booking
+         WHERE status = 'confirmed'
+           AND checked_in_at IS NULL
+           AND day <= ?
+        """,
+        (now.date().isoformat(),),
+    ).fetchall()
+
+    expired = []
+    for row in rows:
+        try:
+            start = datetime.strptime(row["day"], "%Y-%m-%d").replace(
+                hour=row["period"]
+            )
+        except ValueError:
+            # day 存的是坏数据，不该让整个清理任务崩掉。跳过并继续。
+            continue
+        if now > start + timedelta(minutes=grace_minutes):
+            expired.append(row)
+
+    if not expired:
+        return 0
+
     with transaction(conn):
-        rows = conn.execute(
-            """
-            SELECT id, slot_id FROM booking
-             WHERE status = 'confirmed'
-               AND checked_in_at IS NULL
-               AND created_at < datetime('now', ?)
-            """,
-            (limit,),
-        ).fetchall()
-        for row in rows:
+        for row in expired:
             conn.execute(
-                "UPDATE booking SET status = 'released', closed_at = datetime('now'), "
-                "close_reason = 'no_checkin' WHERE id = ?",
-                (row["id"],),
+                "UPDATE booking SET status = 'released', closed_at = ?, "
+                "close_reason = 'no_checkin' WHERE id = ? AND status = 'confirmed'",
+                (_now_text(), row["id"]),
             )
             conn.execute(
                 "UPDATE slot SET booked_count = booked_count - 1 "
                 "WHERE id = ? AND booked_count > 0",
                 (row["slot_id"],),
             )
-        return len(rows)
+    return len(expired)
 
 
 def check_in(
@@ -296,8 +340,8 @@ def check_in(
             raise BookingError("too_late", "已超过签到时间，预约将自动释放")
 
         conn.execute(
-            "UPDATE booking SET checked_in_at = datetime('now') WHERE id = ?",
-            (row["id"],),
+            "UPDATE booking SET checked_in_at = ? WHERE id = ?",
+            (_now_text(), row["id"]),
         )
         return row["code"]
 

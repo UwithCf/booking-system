@@ -309,23 +309,21 @@ def test_availability_reflects_bookings(user, room):
 # ---------------------------------------------------------------- 超时释放
 
 def test_release_expired_frees_slot(app, conn, room):
+    """时段开始 30 分钟后仍未签到，才释放。"""
+    from datetime import datetime
+
     from app.services.booking import release_expired
 
     c = app.test_client()
     register_user(c, "2021112")
     day = _future()
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 16}
-    ).get_json()["data"]
+    c.post("/api/bookings", json={"room_id": room, "day": day, "period": 16})
+    assert c.get("/api/bookings").get_json()["data"]["total"] == 1
 
-    # 把预约时间改到 1 小时前，模拟超时
-    with conn:
-        conn.execute(
-            "UPDATE booking SET created_at = datetime('now', '-1 hour') WHERE id = ?",
-            (created["id"],),
-        )
-
-    released = release_expired(conn, grace_minutes=30)
+    # 把「现在」推到该时段开始 31 分钟之后。不能靠改 created_at ——
+    # release_expired 判的是时段开始时间，跟创建时间无关。
+    after_start = datetime.strptime(day, "%Y-%m-%d").replace(hour=16, minute=31)
+    released = release_expired(conn, grace_minutes=30, now=after_start)
     assert released == 1
 
     slot = conn.execute(
@@ -335,8 +333,49 @@ def test_release_expired_frees_slot(app, conn, room):
     assert slot["booked_count"] == 0
 
 
+def test_future_booking_is_never_released(app, conn, room):
+    """明天的预约不能因为「创建超过 30 分钟」被释放。
+
+    这是曾经的真实缺陷：release_expired 只看 created_at，用户今天约了
+    明天的位置，30 分钟后定时任务就把它释放了，用户第二天到门口才发现
+    位置没了，中间没有任何提示。
+    """
+    from app.services.booking import release_expired
+
+    c = app.test_client()
+    register_user(c, "2021114")
+    day = _future()
+    c.post("/api/bookings", json={"room_id": room, "day": day, "period": 15})
+
+    # 把创建时间改到 10 小时前，模拟「早就约好了」
+    with conn:
+        conn.execute("UPDATE booking SET created_at = datetime('now','-10 hours')")
+
+    assert release_expired(conn, grace_minutes=30) == 0
+    status = conn.execute("SELECT status FROM booking").fetchone()["status"]
+    assert status == "confirmed"
+
+
+def test_booking_not_released_before_slot_starts(app, conn, room):
+    """时段还没开始就不该释放，哪怕创建时间已经过去很久。"""
+    from datetime import datetime
+
+    from app.services.booking import release_expired
+
+    c = app.test_client()
+    register_user(c, "2021115")
+    day = _future()
+    c.post("/api/bookings", json={"room_id": room, "day": day, "period": 20})
+
+    # 时段开始前 1 小时
+    before_start = datetime.strptime(day, "%Y-%m-%d").replace(hour=19, minute=0)
+    assert release_expired(conn, grace_minutes=30, now=before_start) == 0
+
+
 def test_checked_in_booking_not_released(app, conn, room):
     """已签到的预约不应被超时释放，否则人坐在那里位置却被收走。"""
+    from datetime import datetime
+
     from app.services.booking import release_expired
 
     c = app.test_client()
@@ -348,12 +387,12 @@ def test_checked_in_booking_not_released(app, conn, room):
 
     with conn:
         conn.execute(
-            "UPDATE booking SET created_at = datetime('now','-1 hour'), "
-            "checked_in_at = datetime('now') WHERE id = ?",
+            "UPDATE booking SET checked_in_at = datetime('now') WHERE id = ?",
             (created["id"],),
         )
 
-    assert release_expired(conn, grace_minutes=30) == 0
+    after_start = datetime.strptime(day, "%Y-%m-%d").replace(hour=17, minute=31)
+    assert release_expired(conn, grace_minutes=30, now=after_start) == 0
 
 
 # ---------------------------------------------------------------- 管理端

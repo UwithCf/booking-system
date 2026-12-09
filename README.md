@@ -60,8 +60,9 @@ python run.py                    # http://127.0.0.1:5000
 ## 跑测试
 
 ```bash
-python -m pytest                  # 全部测试（不要写死数量，用真实输出为准）
+python -m pytest                  # 单元 + 并发测试（不要写死数量，用真实输出为准）
 python -m ruff check app tests scripts tools run.py   # 静态检查，CI 也跑这个
+python tools/e2e_check.py         # 端到端：自带服务器和临时库，可反复运行
 python tools/mutation_check.py    # 变异测试：验证并发测试真的能抓到缺陷
 python tools/load_test.py         # 真实 HTTP 压测（需先启动服务器）
 ```
@@ -150,6 +151,25 @@ ASGI 需要额外的 `a2wsgi` 适配层。选 Flask 是为了第一次部署就�
 **中文 JSON 用 `app.json.ensure_ascii`，不用 `JSON_AS_ASCII`。** Flask 2.3
 之后那个配置项已经失效（不报错、也不起作用），中文会被转义成 `\u5b9e\u9a8c`。
 配置改了没效果最坑——测试盯的是响应字节，不是配置名。
+
+**超时释放看时段开始时间，不看预约创建时间。** 这里踩过一个致命坑：最初
+`release_expired` 只判断 `created_at < now - 30min`，完全不看时段本身是否
+已经开始。后果是用户今天约明天的位置，30 分钟后定时任务就把它释放了，用户
+第二天到门口才发现位置没了，中间没有任何提示——这个功能等于完全无效。判据
+必须是「时段开始时间 + 宽限期」，未来的预约再怎么老也不该被释放。
+对应的回归测试 `test_future_booking_is_never_released` 就是这么写的。
+
+**时间戳一律由 Python 写本地时间，不用 SQL 的 `datetime('now')`。** SQLite
+的 `datetime('now')` 返回 **UTC**，而 `day` / `period` 表达的是**本地时间**。
+两者混在一个系统里，在中国时区差 8 小时。目前 `created_at` 只用于展示所以
+没暴露，但任何「拿时间戳和时段算差值」的代码都会得到离谱结果。统一走
+`booking.py::_now_text()`，语义只有一种。
+
+**端到端检查脚本自带服务器和临时库。** 最初它直接打 `127.0.0.1:5000` 的
+开发服务器，会往开发库写数据、还会把管理员密码改掉——脚本因此只能跑一次，
+第二次就是「管理员登录 401」，看起来像系统坏了，实际是脚本把环境弄脏了。
+现在它是 `tempfile` + 随机端口 + 子进程起 `run.py`，跑完连库带进程一起清掉，
+可以反复运行，也不会污染任何真实数据。
 
 ## 已知限制
 
