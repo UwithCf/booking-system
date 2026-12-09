@@ -83,6 +83,7 @@ def _clean_student_no(student_no: str) -> str:
 # 登录失败节流
 # ---------------------------------------------------------------------------
 
+
 def _now() -> datetime:
     return datetime.now()
 
@@ -131,6 +132,7 @@ def purge_old_attempts(conn: sqlite3.Connection, *, now: datetime | None = None)
 # 注册 / 登录
 # ---------------------------------------------------------------------------
 
+
 def register(
     conn: sqlite3.Connection,
     student_no: str,
@@ -157,9 +159,7 @@ def register(
     password_hash = generate_password_hash(password)
 
     with transaction(conn):
-        exists = conn.execute(
-            'SELECT 1 FROM "user" WHERE student_no = ?', (student_no,)
-        ).fetchone()
+        exists = conn.execute('SELECT 1 FROM "user" WHERE student_no = ?', (student_no,)).fetchone()
         if exists:
             raise AuthError("student_no_taken", "该学号已注册")
         cur = conn.execute(
@@ -200,7 +200,7 @@ def authenticate(
         )
 
     row = conn.execute(
-        'SELECT id, student_no, name, role, password_hash, token_version '
+        "SELECT id, student_no, name, role, password_hash, token_version "
         'FROM "user" WHERE student_no = ?',
         (cleaned,),
     ).fetchone()
@@ -255,6 +255,7 @@ def get_user(conn: sqlite3.Connection, user_id: int) -> User | None:
 # ---------------------------------------------------------------------------
 # 改密
 # ---------------------------------------------------------------------------
+
 
 def change_password(
     conn: sqlite3.Connection, user_id: int, old_password: str, new_password: str

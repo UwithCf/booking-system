@@ -65,8 +65,7 @@ class Server:
         }
         full_env = {**os.environ, **env}
         seed = subprocess.run(
-            [sys.executable, str(_ROOT / "scripts" / "seed.py"),
-             "--db", str(self.db_path)],
+            [sys.executable, str(_ROOT / "scripts" / "seed.py"), "--db", str(self.db_path)],
             env=full_env,
             capture_output=True,
         )
@@ -93,9 +92,7 @@ class Server:
                 return self
             except Exception:
                 if self.proc.poll() is not None:
-                    raise RuntimeError(
-                        "服务器启动失败，检查 run.py 是否可运行"
-                    ) from None
+                    raise RuntimeError("服务器启动失败，检查 run.py 是否可运行") from None
                 time.sleep(0.1)
         raise RuntimeError("服务器 10 秒内没有就绪")
 
@@ -136,21 +133,16 @@ def _run(db_path: Path, check) -> None:
     with Server(db_path, _free_port()) as srv:
         base = srv.base
         # 每个「身份」用独立的 cookie jar，模拟不同的浏览器
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(CookieJar())
-        )
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
 
-        def call(method: str, path: str, body: dict | None = None,
-                 op=None) -> tuple[int, dict]:
+        def call(method: str, path: str, body: dict | None = None, op=None) -> tuple[int, dict]:
             op = op or opener
             data = None
             headers = {}
             if body is not None:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 headers["Content-Type"] = "application/json; charset=utf-8"
-            req = urllib.request.Request(
-                base + path, data=data, headers=headers, method=method
-            )
+            req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
             try:
                 with op.open(req) as resp:
                     return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -158,9 +150,7 @@ def _run(db_path: Path, check) -> None:
                 return exc.code, json.loads(exc.read().decode("utf-8"))
 
         print("[1] 管理员登录")
-        st, body = call(
-            "POST", "/api/login", {"student_no": "admin", "password": "admin12345"}
-        )
+        st, body = call("POST", "/api/login", {"student_no": "admin", "password": "admin12345"})
         check(st == 200 and body["data"]["is_admin"], f"登录 status={st}")
 
         print("[2] 房间列表（管理端含停用）")
@@ -177,7 +167,8 @@ def _run(db_path: Path, check) -> None:
         day = (date.today() + timedelta(days=1)).isoformat()
         for period in range(8, 14):
             st, body = call(
-                "POST", "/api/bookings",
+                "POST",
+                "/api/bookings",
                 {"room_id": room["id"], "day": day, "period": period},
             )
             if st == 201:
@@ -200,16 +191,16 @@ def _run(db_path: Path, check) -> None:
 
         print("[5] 分页参数校验")
         for q, want in [
-            ("per_page=0", 400), ("per_page=101", 400),
-            ("page=0", 400), ("page=abc", 400),
+            ("per_page=0", 400),
+            ("per_page=101", 400),
+            ("page=0", 400),
+            ("page=abc", 400),
         ]:
             st, _ = call("GET", f"/api/bookings?{q}")
             check(st == want, f"{q} -> {st}")
 
         print("[6] 停用房间")
-        st, body = call(
-            "POST", f"/api/admin/rooms/{room['id']}/active", {"active": False}
-        )
+        st, body = call("POST", f"/api/admin/rooms/{room['id']}/active", {"active": False})
         check(st == 200 and body["data"]["active"] is False, f"停用 status={st}")
         check(body["data"]["affected"] == 6, f"affected={body['data']['affected']}")
 
@@ -222,7 +213,8 @@ def _run(db_path: Path, check) -> None:
         print("[7] 停用后不能新预约")
         day = (date.today() + timedelta(days=2)).isoformat()
         st, body = call(
-            "POST", "/api/bookings",
+            "POST",
+            "/api/bookings",
             {"room_id": room["id"], "day": day, "period": 10},
         )
         check(st == 404 and body["code"] == "room_not_found", f"新预约被拒 status={st}")
@@ -234,12 +226,11 @@ def _run(db_path: Path, check) -> None:
         check(st == 200, "取消成功")
 
         print("[9] 恢复房间后可再约")
-        st, body = call(
-            "POST", f"/api/admin/rooms/{room['id']}/active", {"active": True}
-        )
+        st, body = call("POST", f"/api/admin/rooms/{room['id']}/active", {"active": True})
         check(st == 200 and body["data"]["active"] is True, "恢复成功")
         st, _ = call(
-            "POST", "/api/bookings",
+            "POST",
+            "/api/bookings",
             {"room_id": room["id"], "day": day, "period": 10},
         )
         check(st == 201, f"恢复后预约 status={st}")
@@ -247,24 +238,26 @@ def _run(db_path: Path, check) -> None:
         print("[10] 非管理员不能改房间状态")
         # 用独立 opener：共用管理员会话的话，请求会以管理员身份发出，
         # 403 断言就变成了「什么都没验证」。
-        anon = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(CookieJar())
-        )
+        anon = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
         st, _ = call(
-            "POST", "/api/register",
+            "POST",
+            "/api/register",
             {"student_no": "2029001", "name": "路人", "password": "password123"},
             op=anon,
         )
         check(st == 201, f"注册普通用户 status={st}")
         st, _ = call(
-            "POST", f"/api/admin/rooms/{room['id']}/active",
-            {"active": False}, op=anon,
+            "POST",
+            f"/api/admin/rooms/{room['id']}/active",
+            {"active": False},
+            op=anon,
         )
         check(st == 403, f"普通用户 -> {st}")
 
         print("[11] 修改密码")
         st, _ = call(
-            "POST", "/api/password",
+            "POST",
+            "/api/password",
             {"old_password": "admin12345", "new_password": "newpass12345"},
         )
         check(st == 200, f"改密 status={st}")
@@ -273,7 +266,8 @@ def _run(db_path: Path, check) -> None:
         # 用户此刻明明登录着，只是原密码打错一个字，不该被任何「401 跳登录页」
         # 的逻辑踢下线。
         st, body = call(
-            "POST", "/api/password",
+            "POST",
+            "/api/password",
             {"old_password": "wrongpass", "new_password": "another12345"},
         )
         check(
@@ -282,17 +276,18 @@ def _run(db_path: Path, check) -> None:
         )
 
         st, body = call(
-            "POST", "/api/password",
+            "POST",
+            "/api/password",
             {"old_password": "newpass12345", "new_password": "short"},
         )
         check(st == 400 and body["code"] == "weak_password", f"新密码过短 -> {st}")
 
-        fresh = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(CookieJar())
-        )
+        fresh = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
         st, _ = call(
-            "POST", "/api/login",
-            {"student_no": "admin", "password": "newpass12345"}, op=fresh,
+            "POST",
+            "/api/login",
+            {"student_no": "admin", "password": "newpass12345"},
+            op=fresh,
         )
         check(st == 200, f"用新密码登录 -> {st}")
 
@@ -312,9 +307,7 @@ def _run(db_path: Path, check) -> None:
         check("实验楼".encode() in raw, "响应里是原样中文")
 
         print("[14] 预约不会被提前释放")
-        st, body = call(
-            "GET", "/api/bookings?all=1&per_page=100"
-        )
+        st, body = call("GET", "/api/bookings?all=1&per_page=100")
         future = [b for b in body["data"]["items"] if b["status"] == "confirmed"]
         check(len(future) >= 1, f"仍有 {len(future)} 条待用预约（未被超时任务误删）")
 
@@ -328,14 +321,18 @@ def _run(db_path: Path, check) -> None:
         expected_slots = room["close_period"] - room["open_period"]
         close_day = (date.today() + timedelta(days=3)).isoformat()
         st, body = call(
-            "POST", "/api/admin/slots/close",
+            "POST",
+            "/api/admin/slots/close",
             {"room_id": room["id"], "day": close_day},
         )
-        check(st == 200 and body["data"]["closed"] == expected_slots,
-              f"关闭 status={st} closed={body.get('data', {}).get('closed')}"
-              f"（应为 {expected_slots}）")
+        check(
+            st == 200 and body["data"]["closed"] == expected_slots,
+            f"关闭 status={st} closed={body.get('data', {}).get('closed')}"
+            f"（应为 {expected_slots}）",
+        )
         st, body = call(
-            "POST", "/api/bookings",
+            "POST",
+            "/api/bookings",
             {"room_id": room["id"], "day": close_day, "period": 10},
         )
         check(st == 409 and body["code"] == "slot_closed", f"关后预约被拒 -> {st}")
@@ -346,7 +343,8 @@ def _run(db_path: Path, check) -> None:
 
         print("[16] 重新开放后可以再约")
         st, body = call(
-            "POST", "/api/admin/slots/open",
+            "POST",
+            "/api/admin/slots/open",
             {"room_id": room["id"], "day": close_day},
         )
         check(
@@ -354,7 +352,8 @@ def _run(db_path: Path, check) -> None:
             f"开放 status={st} 解开 {body.get('data', {}).get('closed')} 个",
         )
         st, _ = call(
-            "POST", "/api/bookings",
+            "POST",
+            "/api/bookings",
             {"room_id": room["id"], "day": close_day, "period": 10},
         )
         check(st == 201, f"开放后可约 -> {st}")
@@ -366,7 +365,8 @@ def _run(db_path: Path, check) -> None:
         check("limits" in d, "带取值范围")
 
         st, body = call(
-            "POST", "/api/admin/settings",
+            "POST",
+            "/api/admin/settings",
             {"max_advance_days": 2, "hold_minutes": 45},
         )
         check(
@@ -379,9 +379,13 @@ def _run(db_path: Path, check) -> None:
 
         # 调小之后，原本合法的远期日期要立刻被拒
         st, body = call(
-            "POST", "/api/bookings",
-            {"room_id": room["id"], "day": (date.today() + timedelta(days=5)).isoformat(),
-             "period": 11},
+            "POST",
+            "/api/bookings",
+            {
+                "room_id": room["id"],
+                "day": (date.today() + timedelta(days=5)).isoformat(),
+                "period": 11,
+            },
         )
         check(st == 400 and body["code"] == "too_far", f"超期预约被拒 -> {st}")
 
@@ -393,8 +397,7 @@ def _run(db_path: Path, check) -> None:
             check(st == want, f"{payload} -> {st}")
 
         # 改回默认值，免得影响后面的检查
-        call("POST", "/api/admin/settings",
-             {"max_advance_days": 7, "hold_minutes": 30})
+        call("POST", "/api/admin/settings", {"max_advance_days": 7, "hold_minutes": 30})
 
         print("[18] 405 / 413 也走 JSON 错误格式")
         # 前端所有请求都先 res.json()。服务器要是返回 Flask 默认的 HTML
@@ -404,7 +407,8 @@ def _run(db_path: Path, check) -> None:
         check(st == 405 and body["code"] == "http_405", f"405 -> {st}/{body.get('code')}")
 
         st, body = call(
-            "POST", "/api/login",
+            "POST",
+            "/api/login",
             {"student_no": "x" * 100000, "password": "y"},
         )
         check(st == 413 and body["code"] == "http_413", f"413 -> {st}/{body.get('code')}")
@@ -417,24 +421,22 @@ def _run(db_path: Path, check) -> None:
         first = d["items"][0]
         # 管理端要能一眼看出「谁约的、约的哪儿」，所以这几列必须齐全。
         # 少了 student_no / user_name，管理员还得拿 id 去别的表里对。
-        for key in ("code", "day", "period", "room_name", "student_no",
-                    "user_name", "status"):
+        for key in ("code", "day", "period", "room_name", "student_no", "user_name", "status"):
             check(key in first, f"字段 {key} 在")
 
         print("[20] 查询筛选条件")
         st, body = call("GET", "/api/admin/bookings?status=cancelled&per_page=100")
         items = body["data"]["items"]
-        check(all(b["status"] == "cancelled" for b in items),
-              f"status 筛选生效（{len(items)} 条 cancelled）")
+        check(
+            all(b["status"] == "cancelled" for b in items),
+            f"status 筛选生效（{len(items)} 条 cancelled）",
+        )
 
         st, body = call("GET", f"/api/admin/bookings?day={day}&per_page=100")
         check(all(b["day"] == day for b in body["data"]["items"]), "day 筛选生效")
 
-        st, body = call(
-            "GET", f"/api/admin/bookings?room_id={room['id']}&per_page=100"
-        )
-        check(all(b["room_id"] == room["id"] for b in body["data"]["items"]),
-              "room_id 筛选生效")
+        st, body = call("GET", f"/api/admin/bookings?room_id={room['id']}&per_page=100")
+        check(all(b["room_id"] == room["id"] for b in body["data"]["items"]), "room_id 筛选生效")
 
         # 关键字要能同时命中预约码和学号：管理员手里可能只有其中一样
         code = first["code"]
@@ -479,12 +481,13 @@ def _run(db_path: Path, check) -> None:
 
         print("[22] CSV 注入防护")
         # 注册一个名字就是公式的用户，再看导出里它有没有被中和。
-        evil = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(CookieJar())
+        evil = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        call(
+            "POST",
+            "/api/register",
+            {"student_no": "2029002", "name": "=1+1", "password": "password123"},
+            op=evil,
         )
-        call("POST", "/api/register",
-             {"student_no": "2029002", "name": "=1+1", "password": "password123"},
-             op=evil)
         # 用「明天 + 房间当前可约的某个时段」：前面几步已经把 day 里的
         # 部分时段占掉了，写死 period=20 会撞上「超出营业时间」或「已满」，
         # 于是测试自己失败、看起来像功能坏了。这里从 availability 里挑一个
@@ -499,8 +502,9 @@ def _run(db_path: Path, check) -> None:
             for s in target["slots"]
             if not s["full"] and not s["closed"] and not s["mine"]
         )
-        st, _ = call("POST", "/api/bookings",
-                     {"room_id": room["id"], "day": day, "period": free}, op=evil)
+        st, _ = call(
+            "POST", "/api/bookings", {"room_id": room["id"], "day": day, "period": free}, op=evil
+        )
         check(st == 201, f"恶意用户名用户的预约 status={st}")
 
         with opener.open(urllib.request.Request(base + "/api/admin/bookings.csv")) as r:
@@ -512,6 +516,39 @@ def _run(db_path: Path, check) -> None:
         cells = [cell for row in rows[1:] for cell in row]
         check("'=1+1" in cells, "公式开头的单元格已被加上单引号")
         check("=1+1" not in cells, "不存在未中和的公式单元格")
+
+        print("[23] 签到端点")
+        # 这里只验确定性的三条分支。**成功的签到没法在 e2e 里造**：
+        # 接口不允许约「今天已开始的时段」，而签到窗口是「开始前 15 分钟
+        # 到开始后宽限期」—— 想命中窗口就得等到整点前 15 分钟，会让脚本
+        # 每天大部分时间都失败。成功路径由 tests/test_api.py 里注入 now
+        # 的单元测试覆盖（test_check_in_succeeds_inside_window 等）。
+        st, body = call("POST", f"/api/bookings/{made[1]}/checkin")
+        # too_early 属于「请求本身不合法」→ 400（见 factory.py 的
+        # _BAD_REQUEST 集合），不是 409：409 留给「状态冲突」。
+        check(
+            st == 400 and body["code"] == "too_early",
+            f"明天 9 点的预约现在签到 -> {st}/{body.get('code')}",
+        )
+
+        # 第 8 步已经取消掉 made[0]，签到必须拒绝
+        st, body = call("POST", f"/api/bookings/{made[0]}/checkin")
+        check(
+            st == 409 and body["code"] == "not_checkinable",
+            f"已取消的预约签到 -> {st}/{body.get('code')}",
+        )
+
+        # 别人的预约要报「不存在」，不能泄露「存在但不属于你」
+        st, body = call("POST", f"/api/bookings/{made[1]}/checkin", op=evil)
+        check(
+            st == 404 and body["code"] == "not_found",
+            f"替别人签到 -> {st}/{body.get('code')}",
+        )
+
+        # 未登录不能签到
+        anon2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        st, body = call("POST", f"/api/bookings/{made[1]}/checkin", op=anon2)
+        check(st == 401, f"未登录签到 -> {st}")
 
 
 if __name__ == "__main__":

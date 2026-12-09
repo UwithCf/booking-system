@@ -73,3 +73,7 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Ruff
         run: ruff check app tests scripts tools run.py
+      - name: Ruff format check
+        # 只检查不自动改：CI 直接改文件会让「本地忘了格式化」这件事永远
+        # 不暴露，等到别人 checkout 才撞上一堆无意义的 diff。
+        run: ruff format --check .

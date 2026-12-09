@@ -77,10 +77,18 @@ python run.py                    # http://127.0.0.1:5000
 ```bash
 python -m pytest                  # 单元 + 并发测试（不要写死数量，用真实输出为准）
 python -m ruff check app tests scripts tools run.py   # 静态检查，CI 也跑这个
+python -m ruff format --check .   # 格式检查（CI 也跑）
+python -m coverage run -m pytest && python -m coverage report   # 覆盖率
 python tools/e2e_check.py         # 端到端：自带服务器和临时库，可反复运行
 python tools/mutation_check.py    # 变异测试：验证并发测试真的能抓到缺陷
 python tools/load_test.py         # 真实 HTTP 压测（需先启动服务器）
 ```
+
+应用代码（`app/`）当前行覆盖率 **100%**。这不是为了刷数字：那份报告里
+唯一长期红着的区块是错误处理器、脏数据兜底和并发抢跑，而它们恰好是
+「只有出事时才会跑到」的代码——平时不跑，出事时才发现写错了，就晚了。
+所以 `tests/test_edges.py` 专门覆盖这些分支，每条测试都写明「什么情况下
+会走到这里」。
 
 CI（`.github/workflows/ci.yml`）在 Python 3.10 与 3.12 上各跑一遍完整测试，
 并把并发测试连续跑 3 轮 —— 竞态 bug 是概率性的，只跑一次很可能碰巧通过，
@@ -90,6 +98,9 @@ CI 看起来是绿的其实什么都没测到。
 
 见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。已排除需要绑卡的平台（Render/Railway/Fly），
 推荐 PythonAnywhere 免费版。
+
+接口参考（每个端点的请求字段、返回结构、错误码和**为什么这么设计**）见
+[`docs/API.md`](docs/API.md)。
 
 ## 架构
 
@@ -117,11 +128,15 @@ tests/
   conftest.py        测试夹具
   test_api.py        认证与业务规则
   test_concurrency.py 并发正确性  ← 最重要
+  test_edges.py      兜底分支：脏数据、并发抢跑、错误处理器、工厂配置
   test_migrations.py schema 升级路径（老库 → 新库）
 tools/
   mutation_check.py  变异测试
   load_test.py       HTTP 压测
   e2e_check.py       端到端检查（自带服务器和临时库）
+docs/
+  API.md             接口参考（端点 / 字段 / 错误码 / 设计理由）
+  DEPLOY.md          部署步骤与安全清单
 scripts/
   seed.py            初始化数据
   release_expired.py 定时释放任务
@@ -236,6 +251,29 @@ Windows 上按 GBK 解释，打开就是满屏乱码。
 话管理员得自己对照。查询和导出共用同一份 `_filter_clause()`，避免两处各写
 一遍然后慢慢长歪——查询里做了 LIKE 转义、导出里忘了做，导出结果就会比
 界面上多出几行。
+
+**「不可能发生」的分支要保留，而且要有测试。** 脏日期、并发抢跑命中 0 行、
+短码连续碰撞 10 次、环境变量写成 `yes` 而不是 `1`——这些分支在正常流量下
+永远跑不到，最容易被人当成无用代码删掉。但删掉的后果不是少一个分支：
+
+- 取消 / 签到遇到坏日期，如果直接崩，用户的名额被一条他自己看不见的记录
+  永久占住，既不能取消也不能签到，只能找管理员改库；
+- 并发下 `UPDATE` 命中 0 行却不检查 `rowcount` 就继续扣 `booked_count`，
+  名额会被扣两次，房间明明空着却显示已满；
+- `while True` 取短码，随机源一旦退化（被替换成固定值、熵池枯竭），请求
+  线程永久卡住——进程不报错、只是不再响应，这种故障极难定位。
+
+两处**刻意不一致**的处理值得单独说明：坏日期时**取消放行、签到拒绝**。
+放行取消只会归还名额，最坏是少收一次违约；而签到要写 `checked_in_at`，
+等于承认「用户确实到场了」，这是无法事后核实的。同样是「数据有问题」，
+一个可以往宽松了做，一个不能。
+
+**覆盖率 100% 是副产品，不是目标。** 追求数字很容易写出「调一遍函数、
+断言它没抛异常」这种测试——覆盖率上去了，真出问题时依然抓不到。这里的
+做法相反：先找出「出事时才会跑到」的那些分支，想清楚各自对应哪种真实
+故障，再写一条能复现该故障的测试。`tests/test_edges.py` 里每条测试的
+docstring 都是这么写的（比如用 `BEFORE UPDATE ... RAISE(IGNORE)` 触发器
+模拟「SELECT 之后、UPDATE 之前被另一个进程改掉」，而不是硬说「这里跑一下」）。
 
 ## 已知限制
 

@@ -104,9 +104,7 @@ def test_same_user_cannot_double_book_same_period(app, room, big_room):
     first = client.post("/api/bookings", json={"room_id": room, "day": day, "period": 9})
     assert first.status_code == 201
 
-    second = client.post(
-        "/api/bookings", json={"room_id": big_room, "day": day, "period": 9}
-    )
+    second = client.post("/api/bookings", json={"room_id": big_room, "day": day, "period": 9})
     assert second.status_code == 409, second.get_json()
     assert second.get_json()["code"] == "duplicate_period"
 
@@ -134,9 +132,7 @@ def test_concurrent_cancel_and_book_keeps_count_consistent(app, room):
     client = app.test_client()
     register_user(client, "mixuser1")
 
-    created = client.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 11}
-    )
+    created = client.post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
     assert created.status_code == 201
     booking_id = created.get_json()["data"]["id"]
 

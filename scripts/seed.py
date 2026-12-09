@@ -39,8 +39,14 @@ def main() -> int:
 
     db_path = Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    init_db(db_path)
+    applied = init_db(db_path)
     print(f"数据库已初始化: {db_path}")
+    # 老库升级时把补了哪些结构说出来。静默升级最坑的情况是「以为跑过了、
+    # 其实连的是另一个库」，之后所有报错都指向 no such column。
+    for line in applied:
+        print(f"  已升级 {line}")
+    if not applied:
+        print("  库结构已是最新，无需升级")
 
     conn = connect(db_path)
     try:
@@ -54,12 +60,12 @@ def main() -> int:
                     (name, building, cap, kind, op, cl, note),
                 )
                 added += cur.rowcount
-        print(f"房间: 新增 {added} 个，现有 {conn.execute('SELECT COUNT(*) c FROM room').fetchone()['c']} 个")
+        print(
+            f"房间: 新增 {added} 个，现有 {conn.execute('SELECT COUNT(*) c FROM room').fetchone()['c']} 个"
+        )
 
         if not args.no_admin:
-            exists = conn.execute(
-                'SELECT 1 FROM "user" WHERE role = ?', ("admin",)
-            ).fetchone()
+            exists = conn.execute('SELECT 1 FROM "user" WHERE role = ?', ("admin",)).fetchone()
             if exists:
                 print("管理员已存在，跳过创建")
             else:

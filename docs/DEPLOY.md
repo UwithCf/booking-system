@@ -66,11 +66,13 @@
 
    ```python
    import sys
-   path = '/home/你的用户名/booking-system'
+
+   path = "/home/你的用户名/booking-system"
    if path not in sys.path:
        sys.path.insert(0, path)
 
    from app import create_app
+
    application = create_app()
    ```
 
@@ -172,6 +174,21 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 - [ ] `BOOKING_CORS` 保持留空（除非确实要从别的域名调接口）
 - [ ] 访问 `/health` 返回 `{"ok": true, "database": "ok"}`；返回 503 说明
       数据库有问题，别当成平台抽风
+- [ ] 定时任务里**同时**调了 `release_expired` 与 `purge_old_attempts`
+      （或直接用 `scripts/release_expired.py`，两者都在里面）
+
+### 关于登录节流为什么按学号、不按 IP
+
+节流维度是**学号**（`login_attempt.student_no`），不是 IP。理由有两个：
+
+1. 学号在库里是唯一键，伪造不了；IP 在不信任代理头时只能退化成
+   `request.remote_addr`，而一旦有人照着 `X-Forwarded-For: 1.2.3.4` 改一行
+   头，就等于每次换一个身份继续爆破。
+2. 校园网大量用户共用一个出口 NAT，按 IP 计数会让「隔壁宿舍输错三次密码，
+   你被一起锁住」——这种误伤比攻击本身更常发生。
+
+代价是「同一个人换个学号继续试」不受限；真要挡这个得加验证码，而不是
+继续堆 IP 黑名单。
 
 ### 升级已有部署时
 

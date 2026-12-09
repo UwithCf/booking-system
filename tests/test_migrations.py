@@ -134,9 +134,7 @@ def test_old_database_is_upgraded(tmp_path):
 
     conn = connect(path)
     try:
-        columns = {
-            row[1] for row in conn.execute('PRAGMA table_info("user")').fetchall()
-        }
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("user")').fetchall()}
         assert "token_version" in columns
 
         tables = {
@@ -200,10 +198,13 @@ def test_old_cookie_still_works_after_upgrade(tmp_path):
     )
     client = app.test_client()
 
-    assert client.post(
-        "/api/register",
-        json={"student_no": "2023001", "name": "张三", "password": "password123"},
-    ).status_code == 201
+    assert (
+        client.post(
+            "/api/register",
+            json={"student_no": "2023001", "name": "张三", "password": "password123"},
+        ).status_code
+        == 201
+    )
 
     # 模拟一个升级前的老会话：只有 uid，没有 tv
     with client.session_transaction() as sess:

@@ -47,9 +47,7 @@ def _as_int(value, label: str, *, minimum: int, maximum: int) -> int:
     except (TypeError, ValueError):
         raise booking_svc.BookingError("bad_request", f"{label}必须是整数") from None
     if not minimum <= parsed <= maximum:
-        raise booking_svc.BookingError(
-            "bad_request", f"{label}必须在 {minimum} 到 {maximum} 之间"
-        )
+        raise booking_svc.BookingError("bad_request", f"{label}必须在 {minimum} 到 {maximum} 之间")
     return parsed
 
 
@@ -75,6 +73,7 @@ def _ok(data=_MISSING, **extra):
 # 认证
 # --------------------------------------------------------------------------
 
+
 @bp.post("/register")
 def register():
     body = _json_body()
@@ -91,9 +90,7 @@ def register():
 @bp.post("/login")
 def login():
     body = _json_body()
-    user = auth_svc.authenticate(
-        get_db(), body.get("student_no", ""), body.get("password", "")
-    )
+    user = auth_svc.authenticate(get_db(), body.get("student_no", ""), body.get("password", ""))
     # 登录成功后换发会话，防止会话固定攻击；同时写入会话版本号供后续比对。
     start_session(user)
     return _ok(user_payload(user))
@@ -139,12 +136,17 @@ def change_password():
 # 房间与可用性
 # --------------------------------------------------------------------------
 
+
 @bp.get("/rooms")
 def rooms():
-    rows = get_db().execute(
-        "SELECT id, name, building, capacity, kind, open_period, close_period, note "
-        "FROM room WHERE active = 1 ORDER BY kind, name"
-    ).fetchall()
+    rows = (
+        get_db()
+        .execute(
+            "SELECT id, name, building, capacity, kind, open_period, close_period, note "
+            "FROM room WHERE active = 1 ORDER BY kind, name"
+        )
+        .fetchall()
+    )
     return _ok([dict(r) for r in rows])
 
 
@@ -157,9 +159,7 @@ def availability():
     return _ok(
         {
             "day": day,
-            "rooms": booking_svc.availability(
-                get_db(), day, user_id=user.id if user else None
-            ),
+            "rooms": booking_svc.availability(get_db(), day, user_id=user.id if user else None),
         }
     )
 
@@ -182,6 +182,7 @@ def days():
 # --------------------------------------------------------------------------
 # 预约
 # --------------------------------------------------------------------------
+
 
 @bp.post("/bookings")
 @login_required
@@ -259,6 +260,7 @@ def check_in(booking_id: int):
 # 管理
 # --------------------------------------------------------------------------
 
+
 @bp.get("/admin/rooms")
 @admin_required
 def admin_list_rooms():
@@ -267,10 +269,14 @@ def admin_list_rooms():
     对外的 `/api/rooms` 只返回 `active = 1`，管理员看不到自己停用过的房间，
     就没法把它恢复回来 —— 所以这个接口单独查全部。
     """
-    rows = get_db().execute(
-        "SELECT id, name, building, capacity, kind, open_period, close_period, "
-        "note, active FROM room ORDER BY active DESC, kind, name"
-    ).fetchall()
+    rows = (
+        get_db()
+        .execute(
+            "SELECT id, name, building, capacity, kind, open_period, close_period, "
+            "note, active FROM room ORDER BY active DESC, kind, name"
+        )
+        .fetchall()
+    )
     return _ok([dict(r) for r in rows])
 
 
@@ -337,16 +343,10 @@ def close_slots():
     periods = body.get("periods")
     if periods is not None:
         if not isinstance(periods, list) or not periods:
-            raise booking_svc.BookingError(
-                "bad_request", "periods 必须是非空数组，不传则关闭全天"
-            )
-        periods = [
-            _as_int(p, "时段", minimum=0, maximum=23) for p in periods
-        ]
+            raise booking_svc.BookingError("bad_request", "periods 必须是非空数组，不传则关闭全天")
+        periods = [_as_int(p, "时段", minimum=0, maximum=23) for p in periods]
 
-    result = booking_svc.set_slots_closed(
-        get_db(), room_id, day, periods, closed=True
-    )
+    result = booking_svc.set_slots_closed(get_db(), room_id, day, periods, closed=True)
     return _ok(result)
 
 
@@ -362,16 +362,10 @@ def open_slots():
     periods = body.get("periods")
     if periods is not None:
         if not isinstance(periods, list) or not periods:
-            raise booking_svc.BookingError(
-                "bad_request", "periods 必须是非空数组，不传则开放全天"
-            )
-        periods = [
-            _as_int(p, "时段", minimum=0, maximum=23) for p in periods
-        ]
+            raise booking_svc.BookingError("bad_request", "periods 必须是非空数组，不传则开放全天")
+        periods = [_as_int(p, "时段", minimum=0, maximum=23) for p in periods]
 
-    result = booking_svc.set_slots_closed(
-        get_db(), room_id, day, periods, closed=False
-    )
+    result = booking_svc.set_slots_closed(get_db(), room_id, day, periods, closed=False)
     return _ok(result)
 
 
@@ -431,9 +425,7 @@ def set_room_active(room_id: int):
 
     db = get_db()
     with db:
-        cur = db.execute(
-            "UPDATE room SET active = ? WHERE id = ?", (1 if active else 0, room_id)
-        )
+        cur = db.execute("UPDATE room SET active = ? WHERE id = ?", (1 if active else 0, room_id))
         if cur.rowcount == 0:
             raise booking_svc.BookingError("room_not_found", "房间不存在")
 
@@ -499,6 +491,7 @@ def stats():
 # --------------------------------------------------------------------------
 # 管理：预约查询与导出
 # --------------------------------------------------------------------------
+
 
 def _admin_filters() -> dict:
     """从 query string 里取管理端的筛选条件（查询与导出共用）。"""
@@ -587,10 +580,7 @@ def export_bookings_csv():
     stamp = date.today().strftime("%Y%m%d")
     ascii_name = f"bookings-{stamp}.csv"
     utf8_name = f"预约记录-{stamp}.csv"
-    disposition = (
-        f"attachment; filename=\"{ascii_name}\"; "
-        f"filename*=UTF-8''{quote(utf8_name)}"
-    )
+    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"
 
     return Response(
         payload,

@@ -130,6 +130,7 @@ def _now_text() -> str:
 # 可配置策略（存在 setting 表，管理端可改）
 # ---------------------------------------------------------------------------
 
+
 def get_int_setting(
     conn: sqlite3.Connection,
     key: str,
@@ -169,9 +170,7 @@ def set_int_setting(
     except (TypeError, ValueError):
         raise BookingError("bad_request", f"{key} 必须是整数") from None
     if not minimum <= parsed <= maximum:
-        raise BookingError(
-            "bad_request", f"{key} 必须在 {minimum} 到 {maximum} 之间"
-        )
+        raise BookingError("bad_request", f"{key} 必须在 {minimum} 到 {maximum} 之间")
     with transaction(conn):
         conn.execute(
             "INSERT INTO setting (key, value) VALUES (?, ?) "
@@ -216,6 +215,7 @@ def current_settings(conn: sqlite3.Connection) -> dict:
 # ---------------------------------------------------------------------------
 # 时段行
 # ---------------------------------------------------------------------------
+
 
 def ensure_slots(
     conn: sqlite3.Connection, room_id: int, day: str, *, require_active: bool = True
@@ -272,6 +272,7 @@ def validate_day(day: str, *, max_advance: int | None = None) -> date:
 # ---------------------------------------------------------------------------
 # 抢号
 # ---------------------------------------------------------------------------
+
 
 def book(
     conn: sqlite3.Connection,
@@ -339,13 +340,9 @@ def book(
                 "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ?",
                 (slot["id"],),
             )
-            raise BookingError(
-                "duplicate_period", "你在该时段已有预约，请先取消"
-            ) from None
+            raise BookingError("duplicate_period", "你在该时段已有预约，请先取消") from None
 
-        room = conn.execute(
-            "SELECT name FROM room WHERE id = ?", (room_id,)
-        ).fetchone()
+        room = conn.execute("SELECT name FROM room WHERE id = ?", (room_id,)).fetchone()
         return BookingResult(
             code=code,
             booking_id=cur.lastrowid,
@@ -364,9 +361,7 @@ def _unique_code(conn: sqlite3.Connection) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉易混的 I O 0 1
     for _ in range(10):
         code = "".join(secrets.choice(alphabet) for _ in range(6))
-        exists = conn.execute(
-            "SELECT 1 FROM booking WHERE code = ?", (code,)
-        ).fetchone()
+        exists = conn.execute("SELECT 1 FROM booking WHERE code = ?", (code,)).fetchone()
         if exists is None:
             return code
     raise BookingError("code_exhausted", "系统繁忙，请重试")
@@ -375,6 +370,7 @@ def _unique_code(conn: sqlite3.Connection) -> str:
 # ---------------------------------------------------------------------------
 # 取消
 # ---------------------------------------------------------------------------
+
 
 def cancel(
     conn: sqlite3.Connection,
@@ -412,9 +408,7 @@ def cancel(
             # day 是坏数据时不该让用户彻底卡死，放行取消。
             start = None
         if start is not None and now >= start:
-            raise BookingError(
-                "cancel_too_late", "时段已开始，不能再取消；请使用签到"
-            )
+            raise BookingError("cancel_too_late", "时段已开始，不能再取消；请使用签到")
 
         conn.execute(
             "UPDATE booking SET status = 'cancelled', closed_at = ?, "
@@ -431,6 +425,7 @@ def cancel(
 # ---------------------------------------------------------------------------
 # 定时任务：释放未签到 + 结束已签到
 # ---------------------------------------------------------------------------
+
 
 def _slot_start(day: str, period: int) -> datetime:
     return datetime.strptime(day, "%Y-%m-%d").replace(hour=period)
@@ -459,6 +454,12 @@ def release_expired(
     比较放在 Python 里做而不是写进 SQL，是因为 SQLite 的 `datetime('now')`
     是 **UTC**，而 `day`/`period` 表达的是**本地时间**。两者混在一个
     SQL 条件里，在中国时区会差 8 小时，释放时机完全错位。
+
+    返回值是**真正被改掉的行数**，不是「查出来符合条件的行数」。两者在
+    正常情况下相同，但并发时可能不一致：我们在算时间和真正 UPDATE 之间
+    留有窗口，那条预约可能刚被取消或签到。报出去的数必须等于实际收尾的
+    条数，否则管理端点一下「释放超时预约」看到「已释放 3 个」而实际一个
+    都没动，就再也分不清是没问题还是有 bug。
     """
 
     now = now or datetime.now()
@@ -490,6 +491,7 @@ def release_expired(
         return 0
 
     stamp = _now_text()
+    released = 0
     with transaction(conn):
         for row in expired:
             # 带 `status = 'confirmed'` 条件，防止与并发的取消 / 签到互相覆盖。
@@ -502,16 +504,14 @@ def release_expired(
                 # 这一行刚被别的进程改掉了（取消 / 签到），名额已经由那条路径归还。
                 continue
             conn.execute(
-                "UPDATE slot SET booked_count = booked_count - 1 "
-                "WHERE id = ? AND booked_count > 0",
+                "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ? AND booked_count > 0",
                 (row["slot_id"],),
             )
-    return len(expired)
+            released += 1
+    return released
 
 
-def complete_finished(
-    conn: sqlite3.Connection, *, now: datetime | None = None
-) -> int:
+def complete_finished(conn: sqlite3.Connection, *, now: datetime | None = None) -> int:
     """把「已签到且时段已结束」的预约标记为 `completed`，返回数量。
 
     没有这一步的话，签到过的预约会永远停在 `confirmed`：名次一直被算作
@@ -544,6 +544,7 @@ def complete_finished(
         return 0
 
     stamp = _now_text()
+    completed = 0
     with transaction(conn):
         for row in finished:
             cur = conn.execute(
@@ -554,16 +555,17 @@ def complete_finished(
             if cur.rowcount == 0:
                 continue
             conn.execute(
-                "UPDATE slot SET booked_count = booked_count - 1 "
-                "WHERE id = ? AND booked_count > 0",
+                "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ? AND booked_count > 0",
                 (row["slot_id"],),
             )
-    return len(finished)
+            completed += 1
+    return completed
 
 
 # ---------------------------------------------------------------------------
 # 签到
 # ---------------------------------------------------------------------------
+
 
 def check_in(
     conn: sqlite3.Connection,
@@ -616,6 +618,7 @@ def check_in(
 # 管理端：关闭 / 开放时段
 # ---------------------------------------------------------------------------
 
+
 def set_slots_closed(
     conn: sqlite3.Connection,
     room_id: int,
@@ -659,9 +662,7 @@ def set_slots_closed(
                 f"SELECT COUNT(*) FROM booking WHERE room_id = ? AND day = ? "
                 f"AND status = 'confirmed' AND period IN ({placeholders})"
             )
-            affected = conn.execute(
-                affected_sql, (room_id, day, *wanted)
-            ).fetchone()[0]
+            affected = conn.execute(affected_sql, (room_id, day, *wanted)).fetchone()[0]
         else:
             cur = conn.execute(
                 "UPDATE slot SET closed = ? WHERE room_id = ? AND day = ?",
@@ -679,6 +680,7 @@ def set_slots_closed(
 # ---------------------------------------------------------------------------
 # 查询
 # ---------------------------------------------------------------------------
+
 
 def list_user_bookings(
     conn: sqlite3.Connection,
@@ -713,9 +715,7 @@ def list_user_bookings(
         if not include_closed:
             where += " AND b.status = 'confirmed'"
 
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM booking b {where}", params
-    ).fetchone()[0]
+    total = conn.execute(f"SELECT COUNT(*) FROM booking b {where}", params).fetchone()[0]
 
     sql = f"""
         SELECT b.id, b.code, b.day, b.period, b.status, b.created_at,
@@ -730,9 +730,7 @@ def list_user_bookings(
     return [dict(r) for r in rows], total
 
 
-def availability(
-    conn: sqlite3.Connection, day: str, user_id: int | None = None
-) -> list[dict]:
+def availability(conn: sqlite3.Connection, day: str, user_id: int | None = None) -> list[dict]:
     """某天所有房间的时段占用情况，供前端排布网格。
 
     `user_id` 非空时每个格子会带上 `mine`：当前用户是否已约了该时段。
@@ -806,6 +804,7 @@ def availability(
 # 管理端：全量查询与导出
 # ---------------------------------------------------------------------------
 
+
 def _filter_clause(
     *,
     day: str | None,
@@ -835,9 +834,7 @@ def _filter_clause(
         clauses.append("b.status = ?")
         params.append(status)
     if keyword and keyword.strip():
-        escaped = (
-            keyword.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        )
+        escaped = keyword.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
         clauses.append(
             "(u.student_no LIKE ? ESCAPE '\\' OR u.name LIKE ? ESCAPE '\\' "
@@ -866,13 +863,9 @@ def list_bookings(
     `keyword` 同时匹配学号、姓名、预约码 —— 管理员手上拿到的可能是其中
     任何一个（学生来问「我的码是 ABC123」时不用先问学号）。
     """
-    where, params = _filter_clause(
-        day=day, room_id=room_id, status=status, keyword=keyword
-    )
+    where, params = _filter_clause(day=day, room_id=room_id, status=status, keyword=keyword)
     base = (
-        'FROM booking b JOIN room r ON r.id = b.room_id '
-        'JOIN "user" u ON u.id = b.user_id '
-        f"{where}"
+        f'FROM booking b JOIN room r ON r.id = b.room_id JOIN "user" u ON u.id = b.user_id {where}'
     )
 
     total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
@@ -935,9 +928,7 @@ def export_rows(
     单元格**不做** `=+-@` 转义 —— 那属于 CSV 注入的另一种处理，见
     `app/api/routes.py` 里导出端点处的说明。这里只负责取数据。
     """
-    where, params = _filter_clause(
-        day=day, room_id=room_id, status=status, keyword=keyword
-    )
+    where, params = _filter_clause(day=day, room_id=room_id, status=status, keyword=keyword)
     rows = conn.execute(
         f"""
         SELECT b.code, b.day, b.period, r.name AS room_name, r.building,

@@ -26,3 +26,8 @@ instance/
 .idea/
 *.swp
 .DS_Store
+
+# 测试覆盖率产物
+.coverage
+.coverage.*
+htmlcov/

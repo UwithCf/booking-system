@@ -102,7 +102,9 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--room", type=int, default=3, help="容量 1 的房间 id")
     parser.add_argument(
-        "--period", type=int, default=0,
+        "--period",
+        type=int,
+        default=0,
         help="时段；给 0 表示自动挑一个空着的（推荐，可反复运行）",
     )
     args = parser.parse_args()
@@ -127,9 +129,7 @@ def main() -> int:
     print("准备用户…")
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        prepared = list(
-            pool.map(lambda i: make_user(base, i, run_id), range(args.workers))
-        )
+        prepared = list(pool.map(lambda i: make_user(base, i, run_id), range(args.workers)))
     cookies = [c for c, _ in prepared]
     print(f"  完成 {len(cookies)} 个用户，耗时 {time.perf_counter() - t0:.2f}s\n")
 
@@ -153,8 +153,10 @@ def main() -> int:
     print("\n结果分布:")
     for status in sorted(set(statuses)):
         print(f"  HTTP {status}: {statuses.count(status)} 个")
-    print(f"\n延迟: 中位 {statistics.median(latencies)*1000:.0f}ms, "
-          f"最大 {max(latencies)*1000:.0f}ms")
+    print(
+        f"\n延迟: 中位 {statistics.median(latencies) * 1000:.0f}ms, "
+        f"最大 {max(latencies) * 1000:.0f}ms"
+    )
 
     succeeded = statuses.count(201)
     print(f"\n成功预约: {succeeded} 个（容量 1，期望恰好 1 个）")

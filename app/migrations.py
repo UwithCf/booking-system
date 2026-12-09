@@ -53,6 +53,7 @@ class Migration:
 # 小工具：检查列 / 表是否存在
 # ---------------------------------------------------------------------------
 
+
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     """读一张表的所有列名。表名要加引号，`user` 是 SQL 关键字。"""
     rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
@@ -81,6 +82,7 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> 
 # 迁移 1：user.token_version（改密后让其它设备的旧会话失效）
 # ---------------------------------------------------------------------------
 
+
 def _m001_user_token_version(conn: sqlite3.Connection) -> bool:
     """加 `token_version`，用于「改密后踢掉其它设备」。
 
@@ -97,6 +99,7 @@ def _m001_user_token_version(conn: sqlite3.Connection) -> bool:
 # ---------------------------------------------------------------------------
 # 迁移 2：login_attempt（登录失败节流）
 # ---------------------------------------------------------------------------
+
 
 def _m002_login_attempt(conn: sqlite3.Connection) -> bool:
     """登录失败记录表。
@@ -123,6 +126,7 @@ def _m002_login_attempt(conn: sqlite3.Connection) -> bool:
 # 迁移 3：管理端查询用的索引
 # ---------------------------------------------------------------------------
 
+
 def _m003_booking_admin_indexes(conn: sqlite3.Connection) -> bool:
     """给管理端的「按日期查全部预约」补索引。
 
@@ -131,9 +135,7 @@ def _m003_booking_admin_indexes(conn: sqlite3.Connection) -> bool:
     """
     if "idx_booking_day_status" in _indexes(conn):
         return False
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_booking_day_status ON booking (day, status)"
-    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_booking_day_status ON booking (day, status)")
     return True
 
 

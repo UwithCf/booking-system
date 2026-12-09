@@ -15,6 +15,7 @@ def _future(offset: int = 1) -> str:
 
 # ---------------------------------------------------------------- 响应格式
 
+
 def test_json_response_is_not_ascii_escaped(app, room):
     """接口必须直接返回中文。
 
@@ -94,6 +95,7 @@ def test_health_fails_when_database_is_gone(app, room, conn):
 
 # ---------------------------------------------------------------- 认证
 
+
 def test_register_and_login(client):
     resp = client.post(
         "/api/register",
@@ -105,9 +107,7 @@ def test_register_and_login(client):
     client.post("/api/logout")
     assert client.get("/api/me").get_json()["data"] is None
 
-    login = client.post(
-        "/api/login", json={"student_no": "2021099", "password": "password123"}
-    )
+    login = client.post("/api/login", json={"student_no": "2021099", "password": "password123"})
     assert login.status_code == 200
     assert login.get_json()["data"]["name"] == "王五"
 
@@ -115,18 +115,14 @@ def test_register_and_login(client):
 def test_login_wrong_password(client):
     register_user(client, "2021100")
     client.post("/api/logout")
-    resp = client.post(
-        "/api/login", json={"student_no": "2021100", "password": "wrong-password"}
-    )
+    resp = client.post("/api/login", json={"student_no": "2021100", "password": "wrong-password"})
     assert resp.status_code == 401
     assert resp.get_json()["code"] == "bad_credentials"
 
 
 def test_login_unknown_user_same_error(client):
     """不存在的用户和错误密码必须返回同样的错误，否则可枚举学号。"""
-    resp = client.post(
-        "/api/login", json={"student_no": "9999999", "password": "password123"}
-    )
+    resp = client.post("/api/login", json={"student_no": "9999999", "password": "password123"})
     assert resp.status_code == 401
     assert resp.get_json()["code"] == "bad_credentials"
 
@@ -149,9 +145,9 @@ def test_duplicate_student_no_rejected(client):
 @pytest.mark.parametrize(
     "student_no,password",
     [
-        ("abc", "password123"),          # 太短
-        ("2021", "1234567"),             # 密码 7 位
-        ("20 2102", "password123"),      # 含空格
+        ("abc", "password123"),  # 太短
+        ("2021", "1234567"),  # 密码 7 位
+        ("20 2102", "password123"),  # 含空格
     ],
 )
 def test_register_validation(client, student_no, password):
@@ -181,12 +177,18 @@ def test_change_password(client):
     assert ok.status_code == 200
 
     client.post("/api/logout")
-    assert client.post(
-        "/api/login", json={"student_no": "2021104", "password": "password123"}
-    ).status_code == 401
-    assert client.post(
-        "/api/login", json={"student_no": "2021104", "password": "newpassword456"}
-    ).status_code == 200
+    assert (
+        client.post(
+            "/api/login", json={"student_no": "2021104", "password": "password123"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/login", json={"student_no": "2021104", "password": "newpassword456"}
+        ).status_code
+        == 200
+    )
 
 
 def test_change_password_wrong_old_does_not_kick_user_out(client):
@@ -209,10 +211,9 @@ def test_change_password_wrong_old_does_not_kick_user_out(client):
 
 # ---------------------------------------------------------------- 权限
 
+
 def test_booking_requires_login(client, room):
-    resp = client.post(
-        "/api/bookings", json={"room_id": room, "day": _future(), "period": 10}
-    )
+    resp = client.post("/api/bookings", json={"room_id": room, "day": _future(), "period": 10})
     assert resp.status_code == 401
     assert resp.get_json()["code"] == "login_required"
 
@@ -227,11 +228,10 @@ def test_admin_endpoint_requires_admin(client):
 
 # ---------------------------------------------------------------- 预约规则
 
+
 def test_book_and_cancel(user, room):
     c = user["client"]
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": _future(), "period": 10}
-    )
+    created = c.post("/api/bookings", json={"room_id": room, "day": _future(), "period": 10})
     assert created.status_code == 201
     data = created.get_json()["data"]
     assert len(data["code"]) == 6
@@ -258,9 +258,7 @@ def test_cannot_book_past_day(user, room):
 
 def test_cannot_book_too_far(user, room):
     far = (date.today() + timedelta(days=30)).isoformat()
-    resp = user["client"].post(
-        "/api/bookings", json={"room_id": room, "day": far, "period": 10}
-    )
+    resp = user["client"].post("/api/bookings", json={"room_id": room, "day": far, "period": 10})
     assert resp.status_code == 400
     assert resp.get_json()["code"] == "too_far"
 
@@ -312,6 +310,7 @@ def test_availability_reflects_bookings(user, room):
 
 
 # ---------------------------------------------------------------- 超时释放
+
 
 def test_release_expired_frees_slot(app, conn, room):
     """时段开始 30 分钟后仍未签到，才释放。"""
@@ -386,9 +385,9 @@ def test_checked_in_booking_not_released(app, conn, room):
     c = app.test_client()
     register_user(c, "2021113")
     day = _future()
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 17}
-    ).get_json()["data"]
+    created = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 17}).get_json()[
+        "data"
+    ]
 
     with conn:
         conn.execute(
@@ -400,14 +399,395 @@ def test_checked_in_booking_not_released(app, conn, room):
     assert release_expired(conn, grace_minutes=30, now=after_start) == 0
 
 
+# ---------------------------------------------------------------- 签到
+
+
+def _book(client, room, day, period):
+    return client.post(
+        "/api/bookings", json={"room_id": room, "day": day, "period": period}
+    ).get_json()["data"]
+
+
+def _user_id_of(conn, booking_id: int) -> int:
+    return conn.execute("SELECT user_id FROM booking WHERE id = ?", (booking_id,)).fetchone()[
+        "user_id"
+    ]
+
+
+def test_check_in_succeeds_inside_window(app, conn, room):
+    """时段开始前 15 分钟到「开始 + 宽限期」之间可以签到。"""
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021300")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    # 下界：开始前 15 分钟那一刻就允许
+    code = booking_svc.check_in(conn, user_id, created["id"], now=start - timedelta(minutes=15))
+    assert code == created["code"]
+
+    row = conn.execute(
+        "SELECT checked_in_at FROM booking WHERE id = ?", (created["id"],)
+    ).fetchone()
+    assert row["checked_in_at"]
+    # 状态保持不变，签到只补时间戳
+    assert (
+        conn.execute("SELECT status FROM booking WHERE id = ?", (created["id"],)).fetchone()[
+            "status"
+        ]
+        == "confirmed"
+    )
+
+
+def test_check_in_too_early_rejected(app, conn, room):
+    """提前超过 15 分钟必须拒绝，否则「签到」就失去约束意义。"""
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021301")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    with pytest.raises(booking_svc.BookingError) as excinfo:
+        booking_svc.check_in(
+            conn, user_id, created["id"], now=start - timedelta(minutes=15, seconds=1)
+        )
+    assert excinfo.value.code == "too_early"
+    assert (
+        conn.execute("SELECT checked_in_at FROM booking WHERE id = ?", (created["id"],)).fetchone()[
+            "checked_in_at"
+        ]
+        is None
+    )
+
+
+def test_check_in_too_late_rejected(app, conn, room):
+    """上界必须与 `release_expired` 的释放判据同源：宽限期之后不能再签到。
+
+    两边不同源就会出现「界面说还有效、点签到却被拒」的死区。
+    """
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021302")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    # 默认宽限 30 分钟：恰好 30 分钟那一刻仍可签到
+    assert (
+        booking_svc.check_in(conn, user_id, created["id"], now=start + timedelta(minutes=30))
+        == created["code"]
+    )
+
+    created2 = _book(c, room, day, 10)
+    start2 = datetime.combine(date.fromisoformat(day), time(10, 0))
+    with pytest.raises(booking_svc.BookingError) as excinfo:
+        booking_svc.check_in(
+            conn, user_id, created2["id"], now=start2 + timedelta(minutes=30, seconds=1)
+        )
+    assert excinfo.value.code == "too_late"
+
+
+def test_check_in_respects_hold_minutes_setting(app, conn, room):
+    """宽限期是可配置的，签到上界必须跟着设置一起动。"""
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021303")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    booking_svc.set_int_setting(conn, booking_svc.SETTING_HOLD_MINUTES, 60, minimum=5, maximum=240)
+    # 45 分钟时默认宽限已过，放宽到 60 后应能签到
+    assert (
+        booking_svc.check_in(conn, user_id, created["id"], now=start + timedelta(minutes=45))
+        == created["code"]
+    )
+
+
+def test_check_in_twice_rejected(app, conn, room):
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021304")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    booking_svc.check_in(conn, user_id, created["id"], now=start)
+    with pytest.raises(booking_svc.BookingError) as excinfo:
+        booking_svc.check_in(conn, user_id, created["id"], now=start)
+    assert excinfo.value.code == "already_checked_in"
+
+
+def test_check_in_cancelled_booking_rejected(app, conn, room):
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021305")
+    day = _future()
+    created = _book(c, room, day, 9)
+    user_id = _user_id_of(conn, created["id"])
+    booking_svc.cancel(conn, user_id, created["id"])
+
+    with pytest.raises(booking_svc.BookingError) as excinfo:
+        booking_svc.check_in(conn, user_id, created["id"])
+    assert excinfo.value.code == "not_checkinable"
+
+
+def test_check_in_other_users_booking_is_not_found(app, conn, room):
+    """别人的预约要报「不存在」，不能泄露「存在但不属于你」。"""
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021306")
+    other = app.test_client()
+    register_user(other, "2021307")
+    created = _book(c, room, _future(), 9)
+
+    with pytest.raises(booking_svc.BookingError) as excinfo:
+        booking_svc.check_in(conn, _user_id_of(conn, created["id"]) + 1, created["id"])
+    assert excinfo.value.code == "not_found"
+
+
+def test_checkin_endpoint_persists_and_is_idempotent(app, conn, room):
+    """走真 HTTP 路径：端点返回预约码，第二次调用 409。
+
+    时间窗用「把预约挪到当前小时 + 宽限期放宽到 60 分钟」来消除对
+    测试运行时刻的依赖 —— 否则这个用例每天有半小时会莫名其妙失败。
+    """
+    from datetime import datetime
+
+    c = app.test_client()
+    register_user(c, "2021308")
+    admin = _make_admin(app, conn)
+    admin.post("/api/admin/settings", json={"hold_minutes": 60})
+
+    created = _book(c, room, _future(), 9)
+    now = datetime.now()
+    # 时段起点落在当前整点：起点已过、且距起点不足 60 分钟 → 必在窗口内
+    with conn:
+        conn.execute(
+            "UPDATE booking SET day = ?, period = ? WHERE id = ?",
+            (now.date().isoformat(), now.hour, created["id"]),
+        )
+
+    first = c.post(f"/api/bookings/{created['id']}/checkin")
+    assert first.status_code == 200
+    assert first.get_json()["data"]["code"] == created["code"]
+
+    second = c.post(f"/api/bookings/{created['id']}/checkin")
+    assert second.status_code == 409
+    assert second.get_json()["code"] == "already_checked_in"
+
+
+# ---------------------------------------------------------------- 已签到收尾
+
+
+def _any_user(app, conn, student_no: str = "2021400") -> int:
+    """注册（或复用）一个用户，返回其主键，供直接写库的用例满足外键约束。"""
+    found = conn.execute('SELECT id FROM "user" WHERE student_no = ?', (student_no,)).fetchone()
+    if found:
+        return found["id"]
+    register_user(app.test_client(), student_no, "签到者")
+    return conn.execute('SELECT id FROM "user" WHERE student_no = ?', (student_no,)).fetchone()[
+        "id"
+    ]
+
+
+def _finished_booking(
+    conn, room_id: int, day: str, period: int, user_id: int, code: str = "ZZZ000"
+) -> int:
+    """造一条「已签到」的预约（时段可以已结束也可以未结束），返回 booking id。
+
+    直接写库而不是走接口：接口不允许约过去的日子，而「已结束的时段」
+    本来就只可能通过时间流逝产生，测试里只能自己造。
+    """
+    from datetime import datetime
+
+    conn.execute(
+        "INSERT OR IGNORE INTO slot (room_id, day, period, booked_count) VALUES (?, ?, ?, 0)",
+        (room_id, day, period),
+    )
+    slot_id = conn.execute(
+        "SELECT id FROM slot WHERE room_id = ? AND day = ? AND period = ?",
+        (room_id, day, period),
+    ).fetchone()["id"]
+    conn.execute("UPDATE slot SET booked_count = booked_count + 1 WHERE id = ?", (slot_id,))
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, "
+        "status, checked_in_at) VALUES (?, ?, ?, ?, ?, ?, 'confirmed', ?)",
+        (code, user_id, slot_id, room_id, day, period, stamp),
+    )
+    return conn.execute("SELECT id FROM booking WHERE code = ?", (code,)).fetchone()["id"]
+
+
+def test_complete_finished_closes_checked_in_booking(app, conn, room):
+    """已签到 + 时段已结束 → `completed`，并归还名额。
+
+    没有这一步，签到过的预约会永远停在 `confirmed`：统计里「有效预约」
+    永远偏高，用户列表也永远显示「已确认」。
+    """
+    from app.services import booking as booking_svc
+
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    uid = _any_user(app, conn)
+    with conn:
+        booking_id = _finished_booking(conn, room, yesterday, 23, uid)
+    slot_id = conn.execute("SELECT slot_id FROM booking WHERE id = ?", (booking_id,)).fetchone()[
+        "slot_id"
+    ]
+    assert (
+        conn.execute("SELECT booked_count FROM slot WHERE id = ?", (slot_id,)).fetchone()[
+            "booked_count"
+        ]
+        == 1
+    )
+
+    assert booking_svc.complete_finished(conn) == 1
+
+    row = conn.execute(
+        "SELECT status, close_reason, closed_at FROM booking WHERE id = ?",
+        (booking_id,),
+    ).fetchone()
+    assert row["status"] == "completed"
+    assert row["close_reason"] == "finished"
+    assert row["closed_at"]
+    # 名额必须还回去，否则这个时段永远被一条历史记录占着
+    assert (
+        conn.execute("SELECT booked_count FROM slot WHERE id = ?", (slot_id,)).fetchone()[
+            "booked_count"
+        ]
+        == 0
+    )
+    # 记录本身保留：历史签到数据有价值
+    assert conn.execute("SELECT COUNT(*) AS n FROM booking").fetchone()["n"] == 1
+
+
+def test_complete_finished_is_idempotent(app, conn, room):
+    from app.services import booking as booking_svc
+
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    with conn:
+        _finished_booking(conn, room, yesterday, 23, _any_user(app, conn))
+
+    assert booking_svc.complete_finished(conn) == 1
+    assert booking_svc.complete_finished(conn) == 0
+
+
+def test_complete_finished_leaves_unchecked_booking_alone(app, conn, room):
+    """没签到的预约归 `release_expired` 管，不能被标成 `completed`。"""
+    from app.services import booking as booking_svc
+
+    c = app.test_client()
+    register_user(c, "2021309")
+    day = _future(1)
+    created = _book(c, room, day, 9)
+    with conn:
+        conn.execute(
+            "UPDATE booking SET day = ?, period = 22 WHERE id = ?",
+            ((date.today() - timedelta(days=1)).isoformat(), created["id"]),
+        )
+
+    assert booking_svc.complete_finished(conn) == 0
+    assert (
+        conn.execute("SELECT status FROM booking WHERE id = ?", (created["id"],)).fetchone()[
+            "status"
+        ]
+        == "confirmed"
+    )
+
+
+def test_complete_finished_before_slot_end_does_nothing(app, conn, room):
+    """时段还没结束就不能收尾，否则人还在里面座位就没了。
+
+    时段取「当前这个整点」：起点已过、终点还没到，正好落在
+    「已开始但未结束」的窗口里，与运行时刻无关。
+    """
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    now = datetime.now()
+    today = now.date()
+    period = now.hour
+
+    with conn:
+        _finished_booking(conn, room, today.isoformat(), period, _any_user(app, conn))
+
+    # 时段结束于 period+1 点整，现在还没到
+    assert booking_svc.complete_finished(conn) == 0
+
+    # 推到结束之后一秒，立刻该收尾
+    after = datetime.combine(today, time(period, 0)) + timedelta(
+        minutes=booking_svc.SLOT_MINUTES, seconds=1
+    )
+    assert booking_svc.complete_finished(conn, now=after) == 1
+
+
+def test_release_and_complete_are_disjoint(app, conn, room):
+    """两个定时任务的判据必须互补：同一条预约不能被两边同时处理。"""
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    now = datetime.now()
+
+    # 已签到且未结束（当前整点时段）→ 谁都不该动
+    with conn:
+        done_id = _finished_booking(
+            conn, room, now.date().isoformat(), now.hour, _any_user(app, conn)
+        )
+    assert booking_svc.release_expired(conn, now=now) == 0
+    assert (
+        conn.execute("SELECT status FROM booking WHERE id = ?", (done_id,)).fetchone()["status"]
+        == "confirmed"
+    )
+
+    # 没签到且已超宽限 → 归释放；收尾必须放着不动
+    c = app.test_client()
+    register_user(c, "2021310")
+    missed = _book(c, room, _future(1), 9)
+    with conn:
+        conn.execute(
+            "UPDATE booking SET day = ?, period = 8 WHERE id = ?",
+            ((date.today() - timedelta(days=1)).isoformat(), missed["id"]),
+        )
+    stale = datetime.combine(date.today(), time(12, 0))
+    assert booking_svc.complete_finished(conn, now=stale) == 0
+    assert booking_svc.release_expired(conn, now=stale) == 1
+
+
 # ---------------------------------------------------------------- 管理端
+
 
 def _make_admin(app, conn, student_no: str = "9000001"):
     """把已注册用户提权为管理员（测试里绕过 UI 直接改库）。"""
     c = app.test_client()
     register_user(c, student_no, "管理员")
     with conn:
-        conn.execute('UPDATE "user" SET role = \'admin\' WHERE student_no = ?', (student_no,))
+        conn.execute("UPDATE \"user\" SET role = 'admin' WHERE student_no = ?", (student_no,))
     return c
 
 
@@ -505,9 +885,15 @@ def test_stats_counts_completed_and_released(app, conn, room):
     c = _make_admin(app, conn)
     day = _future()
 
-    done = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).get_json()["data"]
-    lost = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).get_json()["data"]
-    live = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11}).get_json()["data"]
+    done = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).get_json()[
+        "data"
+    ]
+    lost = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).get_json()[
+        "data"
+    ]
+    live = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11}).get_json()[
+        "data"
+    ]
 
     with conn:
         # 已签到并超过时段结束时间 → 应被 complete_finished 收尾
@@ -525,10 +911,7 @@ def test_stats_counts_completed_and_released(app, conn, room):
     assert data["completed_bookings"] == 1
     assert data["released_bookings"] == 1
     # 三个终态加起来必须等于总数，否则统计口径就不自洽了
-    assert (
-        data["active_bookings"] + data["completed_bookings"] + data["released_bookings"]
-        == 3
-    )
+    assert data["active_bookings"] + data["completed_bookings"] + data["released_bookings"] == 3
     assert live["id"] != done["id"]
 
 
@@ -632,7 +1015,9 @@ def test_availability_marks_mine(app, conn, room):
     """
     c = _make_admin(app, conn)
     day = _future()
-    assert c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).status_code == 201
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).status_code == 201
+    )
 
     rooms = c.get(f"/api/availability?day={day}").get_json()["data"]["rooms"]
     target = next(r for r in rooms if r["room_id"] == room)
@@ -663,6 +1048,7 @@ def test_admin_room_list_includes_inactive(app, conn, room):
 
 
 # ---------------------------------------------------------------- 关闭时段
+
 
 def test_close_slots_on_fresh_day_actually_blocks_booking(app, conn, room):
     """关闭一个**从没人约过**的日期，必须真的关上。
@@ -714,12 +1100,13 @@ def test_close_only_given_periods(app, conn, room):
     assert resp.status_code == 200
     assert resp.get_json()["data"]["closed"] == 3
 
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 10}
-    ).get_json()["code"] == "slot_closed"
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 13}
-    ).status_code == 201
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).get_json()["code"]
+        == "slot_closed"
+    )
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 13}).status_code == 201
+    )
 
 
 def test_open_slots_restores_booking(app, conn, room):
@@ -728,9 +1115,9 @@ def test_open_slots_restores_booking(app, conn, room):
     day = _future(2)
 
     c.post("/api/admin/slots/close", json={"room_id": room, "day": day})
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 10}
-    ).status_code == 409
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).status_code == 409
+    )
 
     opened = c.post("/api/admin/slots/open", json={"room_id": room, "day": day})
     assert opened.status_code == 200
@@ -744,12 +1131,12 @@ def test_close_slots_reports_affected_bookings(app, conn, room):
     """关闭时要把会被影响的预约数报出来，管理员据此去通知人。"""
     c = _make_admin(app, conn)
     day = _future(2)
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 10}
-    ).status_code == 201
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 11}
-    ).status_code == 201
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).status_code == 201
+    )
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11}).status_code == 201
+    )
 
     resp = c.post(
         "/api/admin/slots/close",
@@ -768,15 +1155,11 @@ def test_close_slots_rejects_bad_payload(app, conn, room):
     c = _make_admin(app, conn)
     day = _future(2)
 
-    empty = c.post(
-        "/api/admin/slots/close", json={"room_id": room, "day": day, "periods": []}
-    )
+    empty = c.post("/api/admin/slots/close", json={"room_id": room, "day": day, "periods": []})
     assert empty.status_code == 400
     assert empty.get_json()["code"] == "bad_request"
 
-    not_list = c.post(
-        "/api/admin/slots/close", json={"room_id": room, "day": day, "periods": 10}
-    )
+    not_list = c.post("/api/admin/slots/close", json={"room_id": room, "day": day, "periods": 10})
     assert not_list.status_code == 400
 
     out_of_range = c.post(
@@ -784,9 +1167,7 @@ def test_close_slots_rejects_bad_payload(app, conn, room):
     )
     assert out_of_range.status_code == 400
 
-    missing_room = c.post(
-        "/api/admin/slots/close", json={"room_id": 99999, "day": day}
-    )
+    missing_room = c.post("/api/admin/slots/close", json={"room_id": 99999, "day": day})
     assert missing_room.status_code == 404
     assert missing_room.get_json()["code"] == "room_not_found"
 
@@ -809,6 +1190,7 @@ def test_close_slots_can_target_inactive_room(app, conn, room):
 
 # ---------------------------------------------------------------- 预约策略
 
+
 def test_settings_roundtrip(app, conn):
     """策略改完要立刻读得到，并且不需要重启进程。"""
     c = _make_admin(app, conn)
@@ -818,9 +1200,7 @@ def test_settings_roundtrip(app, conn):
     assert initial["hold_minutes"] >= 5
     assert initial["limits"]["max_advance_days"]["max"] >= 30
 
-    saved = c.post(
-        "/api/admin/settings", json={"max_advance_days": 3, "hold_minutes": 45}
-    )
+    saved = c.post("/api/admin/settings", json={"max_advance_days": 3, "hold_minutes": 45})
     assert saved.status_code == 200, saved.get_json()
     data = saved.get_json()["data"]
     assert data["max_advance_days"] == 3
@@ -835,14 +1215,13 @@ def test_settings_roundtrip(app, conn):
 def test_settings_change_takes_effect_immediately(app, conn, room):
     """把「可提前天数」调小之后，原本合法的远期日期要立刻变成非法。"""
     c = _make_admin(app, conn)
-    assert c.post(
-        "/api/bookings", json={"room_id": room, "day": _future(5), "period": 10}
-    ).status_code == 201
+    assert (
+        c.post("/api/bookings", json={"room_id": room, "day": _future(5), "period": 10}).status_code
+        == 201
+    )
 
     c.post("/api/admin/settings", json={"max_advance_days": 2})
-    resp = c.post(
-        "/api/bookings", json={"room_id": room, "day": _future(5), "period": 11}
-    )
+    resp = c.post("/api/bookings", json={"room_id": room, "day": _future(5), "period": 11})
     assert resp.status_code == 400
     assert resp.get_json()["code"] == "too_far"
 
@@ -895,9 +1274,9 @@ def test_hold_minutes_controls_release_grace(app, conn, room):
 
     c = _make_admin(app, conn)
     day = _future(1)
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 9}
-    ).get_json()["data"]
+    created = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).get_json()[
+        "data"
+    ]
 
     c.post("/api/admin/settings", json={"hold_minutes": 60})
 
@@ -919,6 +1298,7 @@ def test_hold_minutes_controls_release_grace(app, conn, room):
 
 # ---------------------------------------------------------------- 取消时间限制
 
+
 def test_cancel_rejected_once_slot_has_started(app, conn, room):
     """时段开始后不能再取消。
 
@@ -933,12 +1313,12 @@ def test_cancel_rejected_once_slot_has_started(app, conn, room):
 
     c = _make_admin(app, conn)
     day = _future(1)
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 9}
-    ).get_json()["data"]
-    user_id = conn.execute(
-        "SELECT user_id FROM booking WHERE id = ?", (created["id"],)
-    ).fetchone()["user_id"]
+    created = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).get_json()[
+        "data"
+    ]
+    user_id = conn.execute("SELECT user_id FROM booking WHERE id = ?", (created["id"],)).fetchone()[
+        "user_id"
+    ]
 
     start = datetime.combine(date.fromisoformat(day), time(9, 0))
 
@@ -946,9 +1326,9 @@ def test_cancel_rejected_once_slot_has_started(app, conn, room):
     booking_svc.cancel(conn, user_id, created["id"], now=start - timedelta(minutes=1))
 
     # 重新建一条，验证开始之后确实拦得住
-    created2 = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 10}
-    ).get_json()["data"]
+    created2 = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10}).get_json()[
+        "data"
+    ]
     start2 = datetime.combine(date.fromisoformat(day), time(10, 0))
 
     # 恰好开始那一刻也算已开始（>= 而非 >），边界不能留缝
@@ -962,9 +1342,9 @@ def test_cancel_too_late_is_409_not_500(app, conn, room):
     """错误码要映射成 409，且给出能照着做的提示。"""
     c = _make_admin(app, conn)
     day = _future(1)
-    created = c.post(
-        "/api/bookings", json={"room_id": room, "day": day, "period": 9}
-    ).get_json()["data"]
+    created = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).get_json()[
+        "data"
+    ]
 
     # 把这条预约挪到今天 0 点开始 —— 无论如何都已经过去了
     with conn:
@@ -981,6 +1361,7 @@ def test_cancel_too_late_is_409_not_500(app, conn, room):
 
 
 # ---------------------------------------------------------------- 预约状态筛选
+
 
 def test_list_bookings_status_filter(app, conn, room):
     """`status` 参数要精确筛选，且和 `all=1` 能叠加。"""
@@ -1013,6 +1394,7 @@ def test_list_bookings_rejects_bad_status(app, conn):
 
 
 # ---------------------------------------------------------------- 管理端查询
+
 
 def test_admin_bookings_lists_everyone(app, conn, room):
     """管理端查询要看到所有人的预约，带学号和姓名。"""
@@ -1109,6 +1491,7 @@ def test_admin_bookings_requires_admin(client):
 
 # ---------------------------------------------------------------- CSV 导出
 
+
 def _parse_csv(text: str) -> list[list[str]]:
     import csv
     import io
@@ -1195,6 +1578,7 @@ def test_export_csv_empty_is_valid(app, conn):
 
 # ---------------------------------------------------------------- 改密踢下线
 
+
 def test_change_password_invalidates_other_sessions(app, conn):
     """改密后其它设备上的会话必须失效。"""
     c = app.test_client()
@@ -1202,15 +1586,21 @@ def test_change_password_invalidates_other_sessions(app, conn):
 
     # 另一台「设备」：同一个应用、独立的 cookie jar
     other = app.test_client()
-    assert other.post(
-        "/api/login", json={"student_no": "2021901", "password": "password123"}
-    ).status_code == 200
+    assert (
+        other.post(
+            "/api/login", json={"student_no": "2021901", "password": "password123"}
+        ).status_code
+        == 200
+    )
     assert other.get("/api/me").get_json()["data"] is not None
 
-    assert c.post(
-        "/api/password",
-        json={"old_password": "password123", "new_password": "newpassword456"},
-    ).status_code == 200
+    assert (
+        c.post(
+            "/api/password",
+            json={"old_password": "password123", "new_password": "newpassword456"},
+        ).status_code
+        == 200
+    )
 
     # 改密的那台自己还在线
     assert c.get("/api/me").get_json()["data"] is not None
@@ -1220,12 +1610,18 @@ def test_change_password_invalidates_other_sessions(app, conn):
     # 被踢的会话连业务接口也调不动
     assert other.get("/api/bookings").status_code == 401
     # 用新密码能重新登录，旧密码不行
-    assert other.post(
-        "/api/login", json={"student_no": "2021901", "password": "password123"}
-    ).status_code == 401
-    assert other.post(
-        "/api/login", json={"student_no": "2021901", "password": "newpassword456"}
-    ).status_code == 200
+    assert (
+        other.post(
+            "/api/login", json={"student_no": "2021901", "password": "password123"}
+        ).status_code
+        == 401
+    )
+    assert (
+        other.post(
+            "/api/login", json={"student_no": "2021901", "password": "newpassword456"}
+        ).status_code
+        == 200
+    )
 
 
 def test_change_password_rejects_wrong_old(app, conn):
@@ -1265,6 +1661,7 @@ def test_change_password_is_not_weak(app, conn):
 
 # ---------------------------------------------------------------- 登录节流
 
+
 def test_login_throttled_after_repeated_failures(app, conn):
     """连续输错要锁定，且锁定期间**正确密码也进不去**。
 
@@ -1276,21 +1673,15 @@ def test_login_throttled_after_repeated_failures(app, conn):
 
     # 前 4 次是普通的「密码错」，第 5 次撞到阈值，当场告知已被锁定
     for i in range(4):
-        resp = c.post(
-            "/api/login", json={"student_no": "2022001", "password": "wrongpass"}
-        )
+        resp = c.post("/api/login", json={"student_no": "2022001", "password": "wrongpass"})
         assert resp.status_code == 401, f"第 {i + 1} 次不该被锁"
         assert resp.get_json()["code"] == "bad_credentials"
 
-    fifth = c.post(
-        "/api/login", json={"student_no": "2022001", "password": "wrongpass"}
-    )
+    fifth = c.post("/api/login", json={"student_no": "2022001", "password": "wrongpass"})
     assert fifth.status_code == 429
     assert fifth.get_json()["code"] == "too_many_attempts"
 
-    locked = c.post(
-        "/api/login", json={"student_no": "2022001", "password": "password123"}
-    )
+    locked = c.post("/api/login", json={"student_no": "2022001", "password": "password123"})
     assert locked.status_code == 429
     assert locked.get_json()["code"] == "too_many_attempts"
 
@@ -1302,19 +1693,19 @@ def test_login_success_resets_failure_counter(app, conn):
 
     for _ in range(2):
         c.post("/api/login", json={"student_no": "2022002", "password": "wrongpass"})
-    assert c.post(
-        "/api/login", json={"student_no": "2022002", "password": "password123"}
-    ).status_code == 200
+    assert (
+        c.post("/api/login", json={"student_no": "2022002", "password": "password123"}).status_code
+        == 200
+    )
 
     # 计数已清零，再错 4 次也不该被锁
     for _ in range(4):
-        resp = c.post(
-            "/api/login", json={"student_no": "2022002", "password": "wrongpass"}
-        )
+        resp = c.post("/api/login", json={"student_no": "2022002", "password": "wrongpass"})
         assert resp.status_code == 401, "旧计数没清零"
-    assert c.post(
-        "/api/login", json={"student_no": "2022002", "password": "password123"}
-    ).status_code == 200
+    assert (
+        c.post("/api/login", json={"student_no": "2022002", "password": "password123"}).status_code
+        == 200
+    )
 
 
 def test_login_throttle_window_expires(app, conn):
@@ -1330,17 +1721,14 @@ def test_login_throttle_window_expires(app, conn):
     base = datetime(2026, 1, 1, 9, 0)
     for i in range(5):
         with pytest.raises(auth_svc.AuthError):
-            auth_svc.authenticate(conn, "2022003", "wrongpass",
-                                  now=base + td(seconds=i))
+            auth_svc.authenticate(conn, "2022003", "wrongpass", now=base + td(seconds=i))
 
     with pytest.raises(auth_svc.AuthError) as excinfo:
-        auth_svc.authenticate(conn, "2022003", "password123",
-                              now=base + td(minutes=10))
+        auth_svc.authenticate(conn, "2022003", "password123", now=base + td(minutes=10))
     assert excinfo.value.code == "too_many_attempts"
 
     # 过了 15 分钟窗口，老失败记录不再计数
-    user = auth_svc.authenticate(conn, "2022003", "password123",
-                                 now=base + td(minutes=16))
+    user = auth_svc.authenticate(conn, "2022003", "password123", now=base + td(minutes=16))
     assert user.student_no == "2022003"
 
 
@@ -1399,6 +1787,7 @@ def test_admin_release_endpoint_also_purges_attempts(app, conn, room):
 
 # ---------------------------------------------------------------- 注册校验
 
+
 @pytest.mark.parametrize(
     "student_no,reason",
     [
@@ -1444,3 +1833,160 @@ def test_register_duplicate_student_no_is_409(client):
     assert resp.status_code == 409
     assert resp.get_json()["code"] == "student_no_taken"
 
+
+# ---------------------------------------------------------------- 兜底分支
+
+
+def test_bad_day_format_is_400_not_500(client):
+    """日期根本无法解析时必须是 `bad_day`(400)，不能是 500。
+
+    `datetime.strptime` 会抛 `ValueError`，没人接住就是 500 —— 而这只
+    是把日期输错，属于用户输入问题，不是系统故障。
+
+    注意这里**不能**用 `2025-1-1`：`strptime` 对非补零是宽容的，它会
+    解析成功然后走到「不能预约过去的日期」分支，返回的是 `past_day`。
+    要触发解析失败得用「格式对但值非法」的串。
+    """
+    register_user(client, "2022300")
+    for bad_day in ("2025-13-01", "2025-02-30", "abcd-ef-gh", "2025/01/01"):
+        resp = client.post("/api/bookings", json={"room_id": 1, "day": bad_day, "period": 10})
+        assert resp.status_code == 400, f"{bad_day} 期望 400，实际 {resp.status_code}"
+        assert resp.get_json()["code"] == "bad_day", bad_day
+
+
+def test_malformed_day_in_db_does_not_break_cleanup(app, conn, room):
+    """库里存在坏日期时，两个定时任务必须跳过它并继续处理其他行。
+
+    坏数据可能来自人工改库或一次失败的迁移。清理任务如果整天崩在
+    同一条脏记录上，所有正常的超时预约就永远释放不掉。
+
+    注意 schema 对 `day` 有长度+分隔符的 CHECK 约束（见 `app/schema.sql`
+    的 `slot`/`booking`），所以造不出 `not-a-date` 这种串 —— 只能造
+    「形状合规但月份非法」的 `2020-13-45`，它的 `strptime` 会失败。
+    """
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    uid = _any_user(app, conn)
+    bad_day = "2020-13-45"
+    with conn:
+        conn.execute(
+            "INSERT INTO slot (room_id, day, period, booked_count) VALUES (?, ?, 5, 1)",
+            (room, bad_day),
+        )
+        checked_in_slot = conn.execute(
+            "SELECT id FROM slot WHERE day = ? AND period = 5", (bad_day,)
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO slot (room_id, day, period, booked_count) VALUES (?, ?, 6, 1)",
+            (room, bad_day),
+        )
+        unchecked_slot = conn.execute(
+            "SELECT id FROM slot WHERE day = ? AND period = 6", (bad_day,)
+        ).fetchone()["id"]
+        # 一条「已签到」的坏日期预约（本该送给 complete_finished）
+        conn.execute(
+            "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, "
+            "status, checked_in_at) VALUES ('BAD001', ?, ?, ?, ?, 5, 'confirmed', "
+            "'2020-01-01 00:00:00')",
+            (uid, checked_in_slot, room, bad_day),
+        )
+        # 一条「未签到」的坏日期预约（本该送给 release_expired）
+        conn.execute(
+            "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, "
+            "status) VALUES ('BAD002', ?, ?, ?, ?, 6, 'confirmed')",
+            (uid, unchecked_slot, room, bad_day),
+        )
+
+    # 两个任务都不该抛异常
+    assert booking_svc.complete_finished(conn, now=datetime(2026, 1, 2, 12, 0)) == 0
+    assert booking_svc.release_expired(conn, now=datetime(2026, 1, 2, 12, 0)) == 0
+    # 坏行原样保留，等人工处理 —— 不能顺手「修」成别的状态
+    rows = conn.execute(
+        "SELECT code, status FROM booking WHERE code LIKE 'BAD%' ORDER BY code"
+    ).fetchall()
+    assert [r["status"] for r in rows] == ["confirmed", "confirmed"]
+
+
+def test_get_int_setting_falls_back_on_garbage(app, conn):
+    """有人手工把 setting.value 改成字符串时，读配置必须退回默认值。
+
+    真实场景：运维用 sqlite3 命令行改库、或者一次失败的迁移把 `"30"`
+    写成了 `"30 分钟"`。这时整个 `/api/availability` 直接 500，全站不可用。
+    """
+    from app.services import booking as booking_svc
+
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('hold_minutes', 'abc')")
+    assert booking_svc.hold_minutes(conn) == booking_svc.DEFAULT_HOLD_MINUTES
+
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('hold_minutes', '9999')")
+    # 越界也算脏数据：不能用它去算释放时间
+    assert booking_svc.hold_minutes(conn) == booking_svc.DEFAULT_HOLD_MINUTES
+
+    # 删掉整行也要回到默认值
+    with conn:
+        conn.execute("DELETE FROM setting WHERE key = 'hold_minutes'")
+    assert booking_svc.hold_minutes(conn) == booking_svc.DEFAULT_HOLD_MINUTES
+
+
+def test_admin_bookings_rejects_unknown_status(app, conn):
+    """非法状态值必须 400，而不是悄悄返回空列表。
+
+    悄悄返回空列表会让管理员以为「真的没有这类预约」，把一个输入笔误
+    当成数据结论。
+    """
+    c = _make_admin(app, conn)
+    resp = c.get("/api/admin/bookings?status=not_a_status")
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_request"
+
+
+def test_room_name_too_long_is_400(app, conn):
+    c = _make_admin(app, conn)
+    resp = c.post("/api/admin/rooms", json={"name": "房" * 61, "capacity": 4})
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_request"
+
+
+def test_open_slots_rejects_bad_periods_payload(app, conn, room):
+    """`periods` 给个空数组或非数组时要明确报错，不能当成「开放全天」."""
+    c = _make_admin(app, conn)
+    day = _future()
+    for payload in ([], "8,9", {"a": 1}, ["abc"]):
+        resp = c.post(
+            "/api/admin/slots/open",
+            json={"room_id": room, "day": day, "periods": payload},
+        )
+        assert resp.status_code == 400, f"{payload!r} 期望 400，实际 {resp.status_code}"
+        assert resp.get_json()["code"] == "bad_request"
+
+
+def test_unknown_route_is_json_404(client):
+    """不存在的接口也要返回 JSON，否则前端 `res.json()` 抛解析异常。"""
+    resp = client.get("/api/no-such-endpoint")
+    assert resp.status_code == 404
+    assert resp.get_json()["code"] == "http_404"
+
+
+def test_unexpected_exception_becomes_json_500(app, monkeypatch):
+    """兜底处理器：任何未捕获异常都转成 JSON 500，不泄露堆栈。
+
+    没有这层的话，前端拿到 HTML 错误页只能显示「网络异常」，
+    真实原因（哪个接口、什么异常）在浏览器里完全看不见。
+    """
+
+    @app.get("/api/_boom")
+    def _boom():
+        raise RuntimeError("故意炸一个")
+
+    # TESTING 模式下 Flask 默认把异常继续抛出，关掉才能测到 errorhandler
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    resp = app.test_client().get("/api/_boom")
+    assert resp.status_code == 500
+    body = resp.get_json()
+    assert body["code"] == "server_error"
+    # 不能把异常文本或堆栈回给客户端
+    assert "故意炸一个" not in resp.get_data(as_text=True)

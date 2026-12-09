@@ -42,7 +42,7 @@ BOOKING_CORRECT = '''        cur = conn.execute(
         )
         if cur.rowcount == 0:'''
 
-BOOKING_MUTATED = '''        _cap = conn.execute(
+BOOKING_MUTATED = """        _cap = conn.execute(
             "SELECT capacity FROM room WHERE id = ?", (room_id,)
         ).fetchone()["capacity"]
         _is_full = slot["booked_count"] >= _cap
@@ -50,7 +50,7 @@ BOOKING_MUTATED = '''        _cap = conn.execute(
             "UPDATE slot SET booked_count = booked_count + 1 WHERE id = ?",
             (slot["id"],),
         )
-        if _is_full:'''
+        if _is_full:"""
 
 # --- 变异 2：拆掉第 1 层（IMMEDIATE → 默认延迟事务） ---
 DB_CORRECT = '    conn.execute("BEGIN IMMEDIATE")'
@@ -87,9 +87,7 @@ def main() -> int:
 
     try:
         # 两层防护同时拆掉，构造真实竞态
-        BOOKING.write_text(
-            booking_src.replace(BOOKING_CORRECT, BOOKING_MUTATED), encoding="utf-8"
-        )
+        BOOKING.write_text(booking_src.replace(BOOKING_CORRECT, BOOKING_MUTATED), encoding="utf-8")
         DB.write_text(db_src.replace(DB_CORRECT, DB_MUTATED), encoding="utf-8")
         print("已注入缺陷：延迟事务 + check-then-act（双层防护均已拆除）")
         print("运行并发测试…")
