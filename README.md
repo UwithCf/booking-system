@@ -16,6 +16,33 @@ PythonAnywhere 免费额度内运行。
 - GitHub 仓库：<https://github.com/UwithCf/booking-system>
 - Gitee 仓库：<https://gitee.com/shi-yuanxiang/booking-system>
 
+## 界面
+
+学生视角：按日期切换，一格一时段，剩余名额和「已约」状态都是服务端算好的。
+
+![时段网格](docs/images/grid.png)
+
+我的预约：四种状态可筛选，签到 / 取消按钮只在状态允许时出现。
+
+![我的预约](docs/images/bookings.png)
+
+管理端：房间增删停用、按时段关闭、预约策略调整、统计。
+
+![管理端](docs/images/admin.png)
+
+管理端全量查询：按日期 / 房间 / 状态 / 关键字筛选，导出 CSV 跟随当前筛选条件。
+
+![预约查询](docs/images/admin-query.png)
+
+登录页：
+
+<img src="docs/images/login.png" width="380" alt="登录">
+
+> 这些截图由 `tools/screenshot.py` 自动生成：脚本用 Edge 的 DevTools 协议
+> 起无头浏览器，登录 → 造好的演示数据 → 按元素裁剪截图。演示数据来自
+> `tools/demo_data.py`。之所以做成脚本而不是手工截图，是因为界面一改
+> 截图就过期，而「README 里的图和实际跑起来不一样」比没有图更糟。
+
 ## 为什么值得看
 
 大部分「预约系统」作业死在并发上：两个人同时点同一个座位，系统都显示
@@ -134,6 +161,9 @@ tools/
   mutation_check.py  变异测试
   load_test.py       HTTP 压测
   e2e_check.py       端到端检查（自带服务器和临时库）
+  demo_data.py       演示数据库（造预约记录，供截图与人工验收）
+  screenshot.py      自动抓 README 截图（Edge DevTools 协议）
+  repo_meta.py       同步 GitHub 仓库的 description / topics
 docs/
   API.md             接口参考（端点 / 字段 / 错误码 / 设计理由）
   DEPLOY.md          部署步骤与安全清单
