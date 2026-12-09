@@ -137,7 +137,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="http://127.0.0.1:5000")
     parser.add_argument("--workers", type=int, default=20)
-    parser.add_argument("--room", type=int, default=3, help="要抢的房间 id（默认 3 是容量 1 的自习间）")
+    parser.add_argument(
+        "--room", type=int, default=3, help="要抢的房间 id（默认 3 是容量 1 的自习间）"
+    )
     parser.add_argument(
         "--period",
         type=int,
