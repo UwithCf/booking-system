@@ -105,24 +105,31 @@ python run.py                    # http://127.0.0.1:5000
 python -m pytest                  # 单元 + 并发测试（不要写死数量，用真实输出为准）
 python -m ruff check app tests scripts tools run.py   # 静态检查，CI 也跑这个
 python -m ruff format --check .   # 格式检查（CI 也跑）
-python -m coverage run -m pytest && python -m coverage report   # 覆盖率
+python -m pytest --cov=app --cov-branch --cov-report=term-missing   # 覆盖率（带分支）
 python tools/e2e_check.py         # 端到端：自带服务器和临时库，可反复运行
 python tools/mutation_check.py    # 变异测试：验证并发测试真的能抓到缺陷
 python tools/load_test.py         # 真实 HTTP 压测（需先启动服务器）
 ```
 
-应用代码（`app/`）当前行覆盖率 **99%**、分支覆盖率 **98%**。唯一长期为 0%
-的文件是 `app/wsgi.py` —— 它只在 PythonAnywhere 加载 WSGI 应用时被执行，
-本地和 CI 都跑不到，这 13 行不是「漏测」而是「本地无法触达」。
+应用代码（`app/`）当前行覆盖率 **100%**、分支覆盖率 **100%**
+（`902 stmts / 0 miss / 222 branch / 0 partial`）。
 
-99% 不是为了刷数字：那份报告里剩下没覆盖的，恰恰是错误处理器、脏数据兜底和
-并发抢跑，它们都是「只有出事时才会跑到」的代码——平时不跑，出事时才发现写错了，
-就晚了。所以 `tests/test_edges.py` 专门覆盖这些分支，每条测试都写明「什么情况下
-会走到这里」。
+其中 `app/wsgi.py` 曾经是唯一长期 0% 的文件——它只在 PythonAnywhere 加载
+WSGI 应用时才会执行，本地跑测试从不经过它。这恰恰是最该测的地方：本地
+153 个测试全绿、上线后 WSGI 那一行 import 炸了，整个站就是 502。所以要
+怎么测它，本身就是个问题：
 
-CI（`.github/workflows/ci.yml`）在 Python 3.10 与 3.12 上各跑一遍完整测试，
-并把并发测试连续跑 3 轮 —— 竞态 bug 是概率性的，只跑一次很可能碰巧通过，
-CI 看起来是绿的其实什么都没测到。
+- 不能只用 `assert application is not None`，那连「应用根本起不来」都测不出；
+- 也不能简单地 `import app.wsgi` ——`conftest.py` 早把项目根塞进了 `sys.path`，
+  模块里那句「根不在就插进去」的分支永远走不到。
+
+`tests/test_wsgi.py` 的做法是：先用 `spec_from_file_location` 按文件路径加载
+（不经过 `sys.path`），同时把项目根从 `sys.path` 里摘掉，模拟「工作目录不是
+项目根」的真实部署环境；再用 `wsgiref.simple_server` 把 `application` 真跑起来
+发几个 HTTP 请求，验证换掉 Flask 开发服务器后应用照常工作。
+
+追求数字很容易写出「调一遍函数、断言它没抛异常」这种测试——覆盖率上去了，
+真出问题时依然抓不到。这里的
 
 ## 压测数据
 
@@ -372,6 +379,13 @@ Windows 上按 GBK 解释，打开就是满屏乱码。
 故障，再写一条能复现该故障的测试。`tests/test_edges.py` 里每条测试的
 docstring 都是这么写的（比如用 `BEFORE UPDATE ... RAISE(IGNORE)` 触发器
 模拟「SELECT 之后、UPDATE 之前被另一个进程改掉」，而不是硬说「这里跑一下」）。
+
+同一个标准也套在 `app/wsgi.py` 上：那 13 行好写，难的是别写成
+`assert application is not None`。真正要证明的是「部署时换个 WSGI 服务器
+还能活」，所以测试里用 `wsgiref` 真起了服务器、真发了请求；为了覆盖
+「工作目录不是项目根」那条分支，还得先把 `sys.path` 里的项目根摘掉，
+再用 `spec_from_file_location` 绕开 `sys.path` 加载——这几个前提少一个，
+测试就退化成走过场。
 
 **安全头最后才加 CSP，是因为它要求前端先干净。** `Content-Security-Policy`
 只允许同源脚本、样式和图片（`default-src 'self'`，另加 `frame-ancestors 'none'`）。

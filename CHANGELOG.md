@@ -3,6 +3,26 @@
 本项目遵循「一个版本一份说明」：每次改动说清楚**为什么**，而不只是列文件名。
 版本号采用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 验证
+
+- 补上 `app/wsgi.py` 的测试（`tests/test_wsgi.py`，6 个用例），应用层覆盖率
+  从行 99% / 分支 98% 提到 **行 100% / 分支 100%**（`902 stmts / 0 miss /
+  222 branch / 0 partial`），测试数 147 → 153
+- 这 13 行此前是全仓唯一长期 0% 的文件，理由写的是「本地无法触达」——但
+  它恰恰是 PythonAnywhere 上**唯一**被加载的模块，本地全绿而上线 502 的
+  盲区就在这里。测试不是 `assert application is not None`，而是：
+  - 用 `wsgiref.simple_server` 真起服务器、真发请求（`/health`、`/api/rooms`、
+    404），证明换掉 Flask 开发服务器后应用照常工作；
+  - 先把项目根从 `sys.path` 摘掉，再用 `spec_from_file_location` 绕开
+    `sys.path` 加载，才走得到「根不在就插进去」那条分支；
+  - `runpy.run_path(..., run_name="__main__")` 验证 `python -m app.wsgi` 的
+    本地调试入口没写坏。
+- 踩到的坑记一笔：第一版用 `exec` 重跑整份源码来模拟 `__main__`，结果顶层
+  `application = create_app()` 造了个新对象，补丁打在旧对象上，真的拉起了
+  debug 服务器（自动重载反复 fork）把测试挂死。拦 `flask.Flask.run` 才拦得住。
+
 ## [1.0.0] - 2026-12-09
 
 首个可用版本。从零写成，覆盖预约的完整生命周期与并发安全。

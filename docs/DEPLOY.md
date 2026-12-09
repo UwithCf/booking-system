@@ -71,10 +71,19 @@
    if path not in sys.path:
        sys.path.insert(0, path)
 
-   from app import create_app
-
-   application = create_app()
+   from app.wsgi import application
    ```
+
+   这里导入的是仓库里的 `app/wsgi.py`，不是在这里重新拼一遍
+   `create_app()`。原因：那一行逻辑（补 `sys.path`、建应用、同时暴露
+   `application` 和 `app` 两个名字）仓库里已经有实现，**而且有测试**
+   （`tests/test_wsgi.py` 会用 `wsgiref` 真起服务器发请求）。部署文件里
+   再抄一遍，就等于维护两份随时会走样的代码——而走样的后果是上线 502，
+   本地还全绿。
+
+   如果你确实想在这里直接建应用，等价的写法是
+   `from app import create_app; application = create_app()`，但那样一来
+   覆盖 `app/wsgi.py` 的那几个测试就管不到你实际跑的东西了。
 
 7. **设置环境变量**（重要）。在 Web 页面的 **Environment variables** 区域加：
 
