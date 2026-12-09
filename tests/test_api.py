@@ -184,6 +184,24 @@ def test_change_password(client):
     ).status_code == 200
 
 
+def test_change_password_wrong_old_does_not_kick_user_out(client):
+    """原密码输错时不能返回 401。
+
+    401 的语义是「你没有登录」。用户此时明明登录着，只是原密码打错一个字，
+    若返回 401，任何「401 就跳登录页」的前端逻辑都会把人踢下线。
+    """
+    register_user(client, "2021105")
+    resp = client.post(
+        "/api/password",
+        json={"old_password": "wrong-password", "new_password": "newpassword456"},
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "old_password_wrong"
+
+    # 会话必须还在
+    assert client.get("/api/me").get_json()["data"] is not None
+
+
 # ---------------------------------------------------------------- 权限
 
 def test_booking_requires_login(client, room):

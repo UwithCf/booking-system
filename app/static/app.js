@@ -435,6 +435,22 @@ function bindForms() {
       toast(err.message, 'error');
     }
   });
+
+  $('#password-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('POST', '/api/password', {
+        old_password: fd.get('old_password'),
+        new_password: fd.get('new_password'),
+      });
+      e.target.reset();
+      toast('密码已修改', 'ok');
+    } catch (err) {
+      // 原密码错、新密码太短都在这里显示，不清空输入让用户可以直接改
+      toast(err.message, 'error');
+    }
+  });
 }
 
 async function init() {

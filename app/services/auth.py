@@ -124,7 +124,11 @@ def change_password(
     if row is None:
         raise AuthError("not_found", "用户不存在")
     if not check_password_hash(row["password_hash"], old_password or ""):
-        raise AuthError("bad_credentials", "原密码错误")
+        # 用 `old_password_wrong` 而不是 `bad_credentials`：带上这个错误码
+        # 前端不会把它当成「登录失效」去跳登录页。用户明明已经登录着，
+        # 只是原密码打错一个字就被踢下线，体验很差，也很容易被误报成 bug。
+        # 401 只留给「未登录/会话过期」这种情况。
+        raise AuthError("old_password_wrong", "原密码错误")
     if len(new_password or "") < 8:
         raise AuthError("weak_password", "新密码至少 8 位")
     # 同 register：哈希在事务外算完再进写事务，避免持锁做 CPU 密集工作。

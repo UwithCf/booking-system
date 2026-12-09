@@ -53,6 +53,22 @@
         </label>
       </div>
 
+      <div class="card">
+        <h2>修改密码</h2>
+        <p class="hint">
+          管理员用默认密码 <code>admin12345</code> 创建时，请第一时间在这里改掉。
+        </p>
+        <form id="password-form" class="form">
+          <label>原密码
+            <input name="old_password" type="password" autocomplete="current-password" required>
+          </label>
+          <label>新密码（至少 8 位）
+            <input name="new_password" type="password" autocomplete="new-password" required>
+          </label>
+          <button type="submit" class="ghost">修改密码</button>
+        </form>
+      </div>
+
       <!-- 管理员区域：仅 is_admin 用户可见 -->
       <div class="card hidden" id="admin-card">
         <h2>管理</h2>

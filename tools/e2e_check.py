@@ -113,8 +113,8 @@ def main() -> int:
     check(st == 201, f"恢复后预约 status={st}")
 
     print("[10] 非管理员不能改房间状态")
-    opener2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
     anon_id, anon_pw = "2029001", "password123"
+    opener2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
     req = urllib.request.Request(
         BASE + "/api/register",
         data=json.dumps({"student_no": anon_id, "name": "路人", "password": anon_pw}).encode(),
@@ -134,6 +134,37 @@ def main() -> int:
     except urllib.error.HTTPError as exc:
         st = exc.code
     check(st == 403, f"普通用户 -> {st}")
+
+    print("[11] 修改密码")
+    st, body = call("POST", "/api/password",
+                    {"old_password": "admin12345", "new_password": "newpass12345"})
+    check(st == 200, f"改密 status={st}")
+
+    # 原密码错时必须拒绝，且必须是 400 而不是 401——401 表示「没登录」，
+    # 用户此刻明明登录着，只是原密码打错一个字，不该被任何「401 跳登录页」
+    # 的逻辑踢下线。
+    st, body = call("POST", "/api/password",
+                    {"old_password": "wrongpass", "new_password": "another12345"})
+    check(st == 400 and body["code"] == "old_password_wrong",
+          f"原密码错 -> {st}/{body.get('code')}")
+
+    # 太短的密码要拒绝
+    st, body = call("POST", "/api/password",
+                    {"old_password": "newpass12345", "new_password": "short"})
+    check(st == 400 and body["code"] == "weak_password", f"新密码过短 -> {st}")
+
+    # 新密码真的能登录
+    opener3 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+    req = urllib.request.Request(
+        BASE + "/api/login",
+        data=json.dumps({"student_no": "admin", "password": "newpass12345"}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with opener3.open(req) as r:
+            st = r.status
+    except urllib.error.HTTPError as exc:
+        st = exc.code
+    check(st == 200, f"用新密码登录 -> {st}")
 
     print(f"\n结果: {ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
