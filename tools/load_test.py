@@ -4,9 +4,9 @@
 走 TCP、真实 cookie、真实 WSGI，比 test_client 更接近生产。
 
 用法：
-    python tools/load_test.py                     # 默认压 http://127.0.0.1:5000
-    python tools/load_test.py --base http://...   # 指定地址
-    python tools/load_test.py --workers 50 --rooms 5
+    python tools/load_test.py                       # 默认压 http://127.0.0.1:5000
+    python tools/load_test.py --base http://...     # 指定地址
+    python tools/load_test.py --workers 50 --room 3 # 50 人抢房间 3 的同一个位置
 
 依赖：只用标准库（urllib），不引入 requests。
 """
@@ -62,37 +62,74 @@ def make_user(base: str, idx: int, run_id: str) -> tuple[str, float]:
     elapsed = time.perf_counter() - start
     if status not in (200, 201):
         raise RuntimeError(f"注册失败 {status}: {payload}")
-    # 从 Set-Cookie 拿 session。这里用 urllib 的简易方式：登录一次取 cookie。
-    # 为简化，直接用登录接口并解析响应头里的 Set-Cookie。
+    # 从 Set-Cookie 拿 session。登录同样要包起来：服务器半路挂掉的话，
+    # urllib 抛的是 URLError，不接住就会在并发池里变成一屏 traceback，
+    # 而真正的信息只有「连不上」三个字。
     req = urllib.request.Request(
         f"{base}/api/login",
         data=json.dumps({"student_no": student_no, "password": "password123"}).encode(),
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        set_cookie = resp.headers.get("Set-Cookie", "")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            set_cookie = resp.headers.get("Set-Cookie", "")
+    except Exception as exc:
+        raise RuntimeError(f"登录失败（{student_no}）: {exc}") from exc
     cookie = set_cookie.split(";")[0] if set_cookie else ""
+    if not cookie:
+        raise RuntimeError(f"登录成功但没拿到 Set-Cookie（{student_no}），无法继续压测")
     return cookie, elapsed
 
 
-def pick_free_period(base: str, day: str, room_id: int) -> int | None:
-    """在目标房间里挑一个还空着的时段。
+def fetch_slots(base: str, day: str) -> list[dict]:
+    """取当天全部房间的时段；连不上服务器时直接抛异常。
 
-    为什么必须挑：压测要验证「N 个人抢 1 个位置只成功 1 个」。如果目标
-    时段在上一轮压测里已经被占满，这一轮的 N 个人会全部 409，成功率 0，
-    脚本随即报告「超卖」——而其实什么都没坏，只是脚本自己用脏了数据库。
-    先探明一个空位，脚本才能对同一个库反复运行。
+    这里必须把「服务器连不上」和「今天没空位」区分开。原先探空位时对任何
+    非 200 都返回 None，调用方于是打印「已经没有空位了，换 --room 或换一天」
+    —— 服务器根本没启动时，用户会照着这句提示去换房间，白折腾半天。
+    网络故障是故障，不是排满。
     """
     status, payload = request("GET", f"{base}/api/availability?day={day}")
     if status != 200:
-        return None
-    for room in payload.get("data", {}).get("rooms", []):
+        detail = payload.get("error") or payload.get("message") or payload.get("raw") or ""
+        raise RuntimeError(
+            f"GET /api/availability 失败（HTTP {status}）{detail}。\n"
+            "   压测打的是真实服务器，先确认它已经启动、--base 地址正确。"
+        )
+    return payload.get("data", {}).get("rooms", [])
+
+
+def probe_slot(base: str, day: str, room_id: int) -> tuple[int, int, int] | None:
+    """返回 (可抢的时段, 该时段剩余名额, 容量)，没有空位时返回 None。
+
+    为什么必须挑空位：压测要验证「N 个人抢同一个位置，成功数恰好等于剩余
+    名额」。如果目标时段在上一轮压测里已经被占满，这一轮的 N 个人会全部
+    409，成功率 0，脚本随即报告「超卖」——而其实什么都没坏，只是脚本自己
+    用脏了数据库。先探明一个空位，脚本才能对同一个库反复运行。
+
+    剩余名额要连**容量**一起返回：种子数据里既有容量 1 的自习间，也有
+    容量 24 的大教室，把期望值写死成 1 会让后者被判成「超卖」。
+    """
+    for room in fetch_slots(base, day):
         if room["room_id"] != room_id:
             continue
         for slot in room["slots"]:
-            if not slot["full"] and not slot["closed"]:
-                return int(slot["period"])
+            if not slot["closed"] and not slot["full"]:
+                free = int(slot["capacity"]) - int(slot["booked"])
+                return int(slot["period"]), free, int(slot["capacity"])
+    return None
+
+
+def slot_capacity(base: str, day: str, room_id: int, period: int) -> tuple[int, int] | None:
+    """指定时段时，单独探一次「剩余名额 + 容量」，用于算期望成功数。"""
+    for room in fetch_slots(base, day):
+        if room["room_id"] != room_id:
+            continue
+        for slot in room["slots"]:
+            if int(slot["period"]) == period:
+                free = int(slot["capacity"]) - int(slot["booked"])
+                return free, int(slot["capacity"])
     return None
 
 
@@ -100,7 +137,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="http://127.0.0.1:5000")
     parser.add_argument("--workers", type=int, default=20)
-    parser.add_argument("--room", type=int, default=3, help="容量 1 的房间 id")
+    parser.add_argument("--room", type=int, default=3, help="要抢的房间 id（默认 3 是容量 1 的自习间）")
     parser.add_argument(
         "--period",
         type=int,
@@ -115,21 +152,45 @@ def main() -> int:
     run_id = f"{time.strftime('%H%M%S')}"
 
     period = args.period
-    if period <= 0:
-        picked = pick_free_period(base, day, args.room)
-        if picked is None:
-            print(f"[失败] 房间 {args.room} 在 {day} 已经没有空位了。")
-            print("   压测需要至少一个空位才能验证不超卖；换 --room 或换一天再试。")
-            return 1
-        period = picked
+    try:
+        if period <= 0:
+            probed = probe_slot(base, day, args.room)
+            if probed is None:
+                print(f"[失败] 房间 {args.room} 在 {day} 已经没有空位了。")
+                print("   压测需要至少一个空位才能验证不超卖；换 --room 或换一天再试。")
+                return 1
+            period, free, capacity = probed
+        else:
+            probed = slot_capacity(base, day, args.room, period)
+            if probed is None:
+                print(f"[失败] 房间 {args.room} 在 {day} 没有时段 {period}。")
+                return 1
+            free, capacity = probed
+    except RuntimeError as exc:
+        print(f"[失败] {exc}")
+        return 1
+
+    if free <= 0:
+        print(f"[失败] 房间 {args.room} 在 {day} 时段 {period} 已约满，无法验证并发争抢。")
+        return 1
+
+    # 并发人数必须**多于**剩余名额，否则没人和别人抢，测不出任何东西。
+    # 用户要的并发数不够时就补到 free+1：至少有一个必然失败的人。
+    workers = max(args.workers, free + 1)
+    expected = min(workers, free)
 
     print(f"目标: {base}   房间: {args.room}   日期: {day}   时段: {period}")
-    print(f"并发: {args.workers} 个用户   批次: {run_id}\n")
+    print(f"容量: {capacity}   剩余: {free}   期望成功: {expected}")
+    print(f"并发: {workers} 个用户   批次: {run_id}\n")
 
     print("准备用户…")
     t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        prepared = list(pool.map(lambda i: make_user(base, i, run_id), range(args.workers)))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            prepared = list(pool.map(lambda i: make_user(base, i, run_id), range(workers)))
+    except RuntimeError as exc:
+        print(f"[失败] {exc}")
+        return 1
     cookies = [c for c, _ in prepared]
     print(f"  完成 {len(cookies)} 个用户，耗时 {time.perf_counter() - t0:.2f}s\n")
 
@@ -144,7 +205,7 @@ def main() -> int:
         return status, time.perf_counter() - start
 
     print("开始并发抢号…")
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(attempt, cookies))
 
     statuses = [s for s, _ in results]
@@ -159,7 +220,7 @@ def main() -> int:
     )
 
     succeeded = statuses.count(201)
-    print(f"\n成功预约: {succeeded} 个（容量 1，期望恰好 1 个）")
+    print(f"\n成功预约: {succeeded} 个（剩余 {free} 个名额，期望恰好 {expected} 个）")
 
     # 断言真实服务器也没超卖
     #
@@ -167,8 +228,16 @@ def main() -> int:
     # 打印这些字符会抛 `UnicodeEncodeError: 'gbk' codec can't encode
     # character '\\u2705'`。那意味着压测**全部通过**之后脚本自己崩掉、退出码
     # 变成 1 —— 一个「成功」被报告成失败，比测试失败更误导人。
-    if succeeded != 1:
-        print("[失败] 超卖！真实服务器在并发下失去了正确性")
+    #
+    # 连接失败（HTTP 0）要单独报：服务器半路挂掉时成功数也会对不上，
+    # 但那时真正的问题是「服务器死了」，不是「超卖」，报错文案不能指错方向。
+    unreachable = statuses.count(0)
+    if unreachable:
+        print(f"[失败] {unreachable} 个请求根本没连上服务器，压测结果不可信")
+        print("   先确认服务器在整个压测过程中都活着（看它的日志有没有异常退出）。")
+        return 1
+    if succeeded != expected:
+        print(f"[失败] 超卖或异常！期望 {expected} 个成功，实际 {succeeded} 个")
         return 1
     if any(s == 500 for s in statuses):
         print("[失败] 出现 500，说明有未处理异常")
