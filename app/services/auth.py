@@ -7,18 +7,43 @@
 - PythonAnywhere 免费版是多 worker 进程，服务端内存 session 不共享；
 - 数据库 session 表要额外清理逻辑；
 - 签名 cookie 无状态，重启不失效，规模小的时候最省心。
-代价是无法「强制踢下线」——本项目不需要这个能力，如果要，得换成
-带服务端存储的 session。
+
+**改密后踢掉其它设备**（`token_version`）
+----------------------------------------
+无状态 cookie 本身做不到「让某个 cookie 失效」。这里的做法是在 cookie 里
+带一个会话版本号，和 `user.token_version` 比对：
+
+- 登录 / 注册时把当时的版本号写进会话；
+- 改密码时把 `user.token_version` 加一；
+- 之后任何带着旧版本号的请求都认不出用户，等于被踢下线。
+
+改密的那个设备自己不会被踢 —— `change_password()` 返回新版本号，调用方
+把它写回当前会话即可。
+
+升级前签发的旧 cookie 里没有版本号字段，此时按 0 处理，而 `token_version`
+的默认值也是 0，所以部署这次改动不会把所有人集体踢下线。
+
+登录失败节流（`login_attempt`）
+------------------------------
+只限制**失败**次数，登录成功就把该学号的失败记录清掉，正常用户完全感觉
+不到。记录放数据库而不是进程内存，因为 PythonAnywhere 是多 worker 部署，
+每个进程各记各的话，轮流打不同进程就绕开了限制。
 """
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..db import transaction
+
+# 同一学号在窗口期内允许的失败次数。阈值取 5：正常人手滑两三次不会撞上，
+# 而在线撞库在 5 次/15 分钟的速率下毫无意义。
+MAX_FAILED_ATTEMPTS = 5
+ATTEMPT_WINDOW_MINUTES = 15
 
 
 class AuthError(Exception):
@@ -34,6 +59,7 @@ class User:
     student_no: str
     name: str
     role: str
+    token_version: int = 0
 
     @property
     def is_admin(self) -> bool:
@@ -52,6 +78,58 @@ def _clean_student_no(student_no: str) -> str:
         raise AuthError("bad_student_no", "学号只能包含字母和数字")
     return value
 
+
+# ---------------------------------------------------------------------------
+# 登录失败节流
+# ---------------------------------------------------------------------------
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _stamp(moment: datetime) -> str:
+    """失败记录的落盘格式，和 `booking._now_text()` 保持同一种语义（本地时间）。"""
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _recent_failures(conn: sqlite3.Connection, student_no: str, now: datetime) -> int:
+    since = _stamp(now - timedelta(minutes=ATTEMPT_WINDOW_MINUTES))
+    row = conn.execute(
+        "SELECT COUNT(*) FROM login_attempt WHERE student_no = ? AND at >= ?",
+        (student_no, since),
+    ).fetchone()
+    return int(row[0])
+
+
+def _record_failure(conn: sqlite3.Connection, student_no: str, now: datetime) -> None:
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO login_attempt (student_no, at) VALUES (?, ?)",
+            (student_no, _stamp(now)),
+        )
+
+
+def _clear_failures(conn: sqlite3.Connection, student_no: str) -> None:
+    with transaction(conn):
+        conn.execute("DELETE FROM login_attempt WHERE student_no = ?", (student_no,))
+
+
+def purge_old_attempts(conn: sqlite3.Connection, *, now: datetime | None = None) -> int:
+    """清掉窗口期之外的失败记录，返回删除行数。
+
+    这张表只增不减的话会一直长。定时任务顺手调一下即可，不调用也不影响
+    正确性（查询带了时间下界），只是表会慢慢变大。
+    """
+    now = now or _now()
+    since = _stamp(now - timedelta(minutes=ATTEMPT_WINDOW_MINUTES))
+    with transaction(conn):
+        cur = conn.execute("DELETE FROM login_attempt WHERE at < ?", (since,))
+        return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# 注册 / 登录
+# ---------------------------------------------------------------------------
 
 def register(
     conn: sqlite3.Connection,
@@ -88,38 +166,107 @@ def register(
             'INSERT INTO "user" (student_no, name, password_hash, role) VALUES (?, ?, ?, ?)',
             (student_no, name, password_hash, role),
         )
-        return User(id=cur.lastrowid, student_no=student_no, name=name, role=role)
+        return User(
+            id=cur.lastrowid,
+            student_no=student_no,
+            name=name,
+            role=role,
+            token_version=0,
+        )
 
 
-def authenticate(conn: sqlite3.Connection, student_no: str, password: str) -> User:
+def authenticate(
+    conn: sqlite3.Connection,
+    student_no: str,
+    password: str,
+    *,
+    now: datetime | None = None,
+) -> User:
+    """校验学号密码，成功返回 `User`（含当前 `token_version`）。
+
+    连续失败超过阈值时抛 `too_many_attempts`，由 API 层转成 429。
+    """
+    now = now or _now()
+    cleaned = (student_no or "").strip()
+
+    # 先看失败次数。注意这里查的是「学号」而不是「用户」：即使学号不存在，
+    # 也会被计数，否则攻击者可以用一个不存在的学号无限试探密码复杂度判断
+    # 逻辑。代价是别人可以拿你的学号把你锁一会儿，但窗口只有 15 分钟，
+    # 而且真正被锁住的只是「继续试密码」这个动作 —— 正常登录不受影响。
+    if _recent_failures(conn, cleaned, now) >= MAX_FAILED_ATTEMPTS:
+        raise AuthError(
+            "too_many_attempts",
+            f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
+        )
+
     row = conn.execute(
-        'SELECT id, student_no, name, role, password_hash FROM "user" WHERE student_no = ?',
-        ((student_no or "").strip(),),
+        'SELECT id, student_no, name, role, password_hash, token_version '
+        'FROM "user" WHERE student_no = ?',
+        (cleaned,),
     ).fetchone()
+
+    def _reject() -> AuthError:
+        # 只有「确实尝试了密码」才算失败并计数。注意不能在这里直接 return，
+        # 调用方要拿到异常对象统一抛。
+        _record_failure(conn, cleaned, now)
+        remaining = MAX_FAILED_ATTEMPTS - _recent_failures(conn, cleaned, now)
+        if remaining <= 0:
+            return AuthError(
+                "too_many_attempts",
+                f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
+            )
+        return AuthError("bad_credentials", "学号或密码错误")
+
     if row is None:
         # 仍然做一次哈希比对，让「用户不存在」和「密码错误」耗时接近，
         # 减少通过响应时间枚举学号的可能。
         check_password_hash(generate_password_hash("dummy"), password or "")
-        raise AuthError("bad_credentials", "学号或密码错误")
+        raise _reject()
     if not check_password_hash(row["password_hash"], password or ""):
-        raise AuthError("bad_credentials", "学号或密码错误")
-    return User(id=row["id"], student_no=row["student_no"], name=row["name"], role=row["role"])
+        raise _reject()
+
+    # 登录成功清空该学号的失败记录：正常用户不该被自己以前的手滑连累。
+    _clear_failures(conn, cleaned)
+    return User(
+        id=row["id"],
+        student_no=row["student_no"],
+        name=row["name"],
+        role=row["role"],
+        token_version=row["token_version"],
+    )
 
 
 def get_user(conn: sqlite3.Connection, user_id: int) -> User | None:
     row = conn.execute(
-        'SELECT id, student_no, name, role FROM "user" WHERE id = ?', (user_id,)
+        'SELECT id, student_no, name, role, token_version FROM "user" WHERE id = ?',
+        (user_id,),
     ).fetchone()
     if row is None:
         return None
-    return User(id=row["id"], student_no=row["student_no"], name=row["name"], role=row["role"])
+    return User(
+        id=row["id"],
+        student_no=row["student_no"],
+        name=row["name"],
+        role=row["role"],
+        token_version=row["token_version"],
+    )
 
+
+# ---------------------------------------------------------------------------
+# 改密
+# ---------------------------------------------------------------------------
 
 def change_password(
     conn: sqlite3.Connection, user_id: int, old_password: str, new_password: str
-) -> None:
+) -> int:
+    """改密码，返回新的 `token_version`。
+
+    版本号 +1 会让所有其它设备上的旧会话立刻失效 —— 这正是改密的意义：
+    如果密码是被别人偷走的，光改掉却不失效旧会话，对方照样能一直用下去。
+    改密的这台设备拿到返回值后应把新版本号写回自己的会话，从而保持登录。
+    """
     row = conn.execute(
-        'SELECT password_hash FROM "user" WHERE id = ?', (user_id,)
+        'SELECT password_hash, token_version FROM "user" WHERE id = ?', (user_id,)
     ).fetchone()
     if row is None:
         raise AuthError("not_found", "用户不存在")
@@ -131,10 +278,14 @@ def change_password(
         raise AuthError("old_password_wrong", "原密码错误")
     if len(new_password or "") < 8:
         raise AuthError("weak_password", "新密码至少 8 位")
+    if new_password == old_password:
+        raise AuthError("weak_password", "新密码不能与原密码相同")
     # 同 register：哈希在事务外算完再进写事务，避免持锁做 CPU 密集工作。
     new_hash = generate_password_hash(new_password)
+    new_version = int(row["token_version"]) + 1
     with transaction(conn):
         conn.execute(
-            'UPDATE "user" SET password_hash = ? WHERE id = ?',
-            (new_hash, user_id),
+            'UPDATE "user" SET password_hash = ?, token_version = ? WHERE id = ?',
+            (new_hash, new_version, user_id),
         )
+    return new_version

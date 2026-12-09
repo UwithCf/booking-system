@@ -16,6 +16,8 @@ cookie 属性）。
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import shutil
@@ -406,6 +408,110 @@ def _run(db_path: Path, check) -> None:
             {"student_no": "x" * 100000, "password": "y"},
         )
         check(st == 413 and body["code"] == "http_413", f"413 -> {st}/{body.get('code')}")
+
+        print("[19] 管理端全量预约查询")
+        st, body = call("GET", "/api/admin/bookings?per_page=100")
+        d = body["data"]
+        check(st == 200, f"查询 status={st}")
+        check(d["total"] >= 1, f"total={d['total']}")
+        first = d["items"][0]
+        # 管理端要能一眼看出「谁约的、约的哪儿」，所以这几列必须齐全。
+        # 少了 student_no / user_name，管理员还得拿 id 去别的表里对。
+        for key in ("code", "day", "period", "room_name", "student_no",
+                    "user_name", "status"):
+            check(key in first, f"字段 {key} 在")
+
+        print("[20] 查询筛选条件")
+        st, body = call("GET", "/api/admin/bookings?status=cancelled&per_page=100")
+        items = body["data"]["items"]
+        check(all(b["status"] == "cancelled" for b in items),
+              f"status 筛选生效（{len(items)} 条 cancelled）")
+
+        st, body = call("GET", f"/api/admin/bookings?day={day}&per_page=100")
+        check(all(b["day"] == day for b in body["data"]["items"]), "day 筛选生效")
+
+        st, body = call(
+            "GET", f"/api/admin/bookings?room_id={room['id']}&per_page=100"
+        )
+        check(all(b["room_id"] == room["id"] for b in body["data"]["items"]),
+              "room_id 筛选生效")
+
+        # 关键字要能同时命中预约码和学号：管理员手里可能只有其中一样
+        code = first["code"]
+        st, body = call("GET", f"/api/admin/bookings?q={code}")
+        check(body["data"]["total"] == 1, f"按预约码搜到 {body['data']['total']} 条")
+        st, body = call("GET", f"/api/admin/bookings?q={first['student_no']}")
+        check(body["data"]["total"] >= 1, f"按学号搜到 {body['data']['total']} 条")
+
+        st, _ = call("GET", "/api/admin/bookings?status=not_a_status")
+        check(st == 400, f"非法 status -> {st}")
+
+        st, _ = call("GET", "/api/admin/bookings?room_id=abc")
+        check(st == 400, f"非法 room_id -> {st}")
+
+        st, _ = call("GET", "/api/admin/bookings?per_page=101")
+        check(st == 400, f"per_page 超限 -> {st}")
+
+        print("[21] CSV 导出")
+        req = urllib.request.Request(base + "/api/admin/bookings.csv")
+        with opener.open(req) as r:
+            raw = r.read()
+            ctype = r.headers.get("Content-Type", "")
+            disp = r.headers.get("Content-Disposition", "")
+            cache = r.headers.get("Cache-Control", "")
+        # BOM 必须是最前面三个字节，否则 Excel 在中文 Windows 上按 GBK
+        # 解释，打开就是乱码。
+        check(raw.startswith(b"\xef\xbb\xbf"), "CSV 带 UTF-8 BOM")
+        check("text/csv" in ctype, f"Content-Type={ctype}")
+        check("attachment" in disp, "是附件下载")
+        check("filename*=UTF-8''" in disp, "文件名带 UTF-8 编码声明")
+        check("no-store" in cache, f"不可缓存 Cache-Control={cache}")
+
+        text = raw.decode("utf-8-sig")
+        lines = text.splitlines()
+        check(len(lines) >= 2, f"CSV 有 {len(lines)} 行（表头 + 数据）")
+        check("预约码" in lines[0], f"表头是中文：{lines[0][:40]}")
+
+        # 导出的行数要和筛选后的总数对得上，否则「导出全部」会悄悄丢数据
+        st, body = call("GET", "/api/admin/bookings?per_page=1")
+        total = body["data"]["total"]
+        check(len(lines) - 1 == total, f"导出行数 {len(lines) - 1} == 总数 {total}")
+
+        print("[22] CSV 注入防护")
+        # 注册一个名字就是公式的用户，再看导出里它有没有被中和。
+        evil = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(CookieJar())
+        )
+        call("POST", "/api/register",
+             {"student_no": "2029002", "name": "=1+1", "password": "password123"},
+             op=evil)
+        # 用「明天 + 房间当前可约的某个时段」：前面几步已经把 day 里的
+        # 部分时段占掉了，写死 period=20 会撞上「超出营业时间」或「已满」，
+        # 于是测试自己失败、看起来像功能坏了。这里从 availability 里挑一个
+        # 真正空着的时段。
+        st, avail = call("GET", f"/api/availability?day={day}")
+        target = next(r for r in avail["data"]["rooms"] if r["room_id"] == room["id"])
+        # 字段是 `full` / `closed` / `mine`（见 availability() 返回的格子结构），
+        # 没有 `available` —— 写成它只会拿到 KeyError，把「功能坏了」和
+        # 「测试写错了」混在一起。
+        free = next(
+            s["period"]
+            for s in target["slots"]
+            if not s["full"] and not s["closed"] and not s["mine"]
+        )
+        st, _ = call("POST", "/api/bookings",
+                     {"room_id": room["id"], "day": day, "period": free}, op=evil)
+        check(st == 201, f"恶意用户名用户的预约 status={st}")
+
+        with opener.open(urllib.request.Request(base + "/api/admin/bookings.csv")) as r:
+            text = r.read().decode("utf-8-sig")
+        # 关键：不能出现「裸」的公式单元格。加前缀单引号之后是 '=1+1。
+        # 用 csv 模块解析而不是 split(",")：姓名里带逗号时按逗号切会错位，
+        # 而且引号内的逗号本来是合法的。
+        rows = list(csv.reader(io.StringIO(text)))
+        cells = [cell for row in rows[1:] for cell in row]
+        check("'=1+1" in cells, "公式开头的单元格已被加上单引号")
+        check("=1+1" not in cells, "不存在未中和的公式单元格")
 
 
 if __name__ == "__main__":

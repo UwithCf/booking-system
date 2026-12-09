@@ -21,7 +21,12 @@ CREATE TABLE IF NOT EXISTS "user" (
     password_hash TEXT    NOT NULL,
     role          TEXT    NOT NULL DEFAULT 'student'
                           CHECK (role IN ('student', 'admin')),
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    -- 会话版本号。改密码时 +1，于是所有带旧版本号的 cookie 立即失效。
+    -- 会话是无状态签名 cookie，没有这一列就没法「改密后踢掉其它设备」。
+    -- 默认 0 让升级前签发的旧 cookie（里面没有这个字段）继续可用，
+    -- 部署时不会把所有人集体踢下线。详见 app/migrations.py。
+    token_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS room (
@@ -83,10 +88,27 @@ CREATE INDEX IF NOT EXISTS idx_booking_slot ON booking (slot_id);
 -- 没有这个索引会全表扫描。
 CREATE INDEX IF NOT EXISTS idx_booking_room_status_day
     ON booking (room_id, status, day);
+-- 管理端「按日期查全部预约」走这个索引。预约流水只增不减，
+-- 没有索引的话几个月后翻页就开始明显变慢。
+CREATE INDEX IF NOT EXISTS idx_booking_day_status ON booking (day, status);
 -- 同一个人在同一时段只能有一个生效预约，防止同时占两个房间。
 -- 用部分索引而不是普通唯一索引，因为取消掉的历史记录必须保留。
 CREATE UNIQUE INDEX IF NOT EXISTS uq_booking_user_slot_active
     ON booking (user_id, day, period) WHERE status = 'confirmed';
+
+-- 登录失败记录，用于节流。
+--
+-- 为什么不放进程内存：PythonAnywhere 是多 worker 部署，每个进程各记各的，
+-- 攻击者轮流打不同进程就绕开了限制。失败记录必须共享，而本项目唯一的
+-- 共享存储就是数据库。
+-- 只记失败；登录成功后该学号的记录会被清掉，正常用户不会撞上限制。
+CREATE TABLE IF NOT EXISTS login_attempt (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_no TEXT    NOT NULL,
+    at         TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_attempt ON login_attempt (student_no, at);
 
 -- 运行期配置（不写死在代码里、改了不用重启进程那一类）。
 -- 目前使用两个键：
@@ -102,3 +124,12 @@ CREATE TABLE IF NOT EXISTS setting (
 -- 初始值。用 INSERT OR IGNORE 保证重复初始化不会覆盖管理员改过的值。
 INSERT OR IGNORE INTO setting (key, value) VALUES ('max_advance_days', '7');
 INSERT OR IGNORE INTO setting (key, value) VALUES ('hold_minutes', '30');
+
+-- 关于「本文件只描述最新结构」
+-- --------------------------
+-- 上面全是 CREATE ... IF NOT EXISTS，而这对**已经存在**的表完全不起作用：
+-- 给 user 加一列之后再执行一遍，那一列根本不会出现，接口随后在
+-- `no such column` 上 500。所以老库的增量改动写在 app/migrations.py 里，
+-- 版本号存在 PRAGMA user_version。改结构请同时改两处：
+--   1. 这里（全新库一步到位）
+--   2. migrations.py 里追加一条迁移（老库增量补齐）

@@ -47,10 +47,19 @@
 
       <div class="card">
         <h2>我的预约</h2>
+        <div class="filters">
+          <label class="inline">
+            状态
+            <select id="booking-status">
+              <option value="confirmed">有效预约</option>
+              <option value="">全部记录</option>
+              <option value="completed">已完成</option>
+              <option value="cancelled">已取消</option>
+              <option value="released">已释放</option>
+            </select>
+          </label>
+        </div>
         <div id="my-bookings" class="bookings"></div>
-        <label class="inline">
-          <input type="checkbox" id="show-all"> 显示历史记录
-        </label>
       </div>
 
       <div class="card">
@@ -149,6 +158,45 @@
           </div>
           <button type="submit" class="primary">保存策略</button>
         </form>
+      </div>
+
+      <!-- 管理员：预约查询与导出 -->
+      <div class="card hidden" id="admin-query-card">
+        <h2>预约查询</h2>
+        <p class="hint">
+          关键字同时匹配学号、姓名和预约码。空条件表示查全部。
+          导出按当前筛选条件走，导出全量而不是当前页。
+        </p>
+        <form id="admin-query-form" class="form room-form">
+          <div class="row2">
+            <label>日期<input name="day" type="date"></label>
+            <label>关键字<input name="q" placeholder="学号 / 姓名 / 预约码"></label>
+          </div>
+          <div class="row2">
+            <label>房间
+              <select name="room_id" id="query-room">
+                <option value="">全部房间</option>
+              </select>
+            </label>
+            <label>状态
+              <select name="status">
+                <option value="">全部状态</option>
+                <option value="confirmed">已确认</option>
+                <option value="completed">已完成</option>
+                <option value="cancelled">已取消</option>
+                <option value="released">已释放</option>
+              </select>
+            </label>
+          </div>
+          <div class="admin-actions">
+            <button type="submit" class="primary">查询</button>
+            <button type="button" class="ghost" id="export-btn">导出 CSV</button>
+            <button type="button" class="ghost" id="query-reset">清空条件</button>
+          </div>
+        </form>
+        <div id="query-summary" class="hint"></div>
+        <div id="query-table" class="table-wrap"></div>
+        <div id="query-pager" class="pager"></div>
       </div>
     </section>
   </main>

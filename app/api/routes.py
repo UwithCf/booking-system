@@ -10,15 +10,24 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import sqlite3
 from datetime import date, timedelta
+from urllib.parse import quote
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, Response, jsonify, request, session
 
 from ..db import get_db
 from ..services import auth as auth_svc
 from ..services import booking as booking_svc
-from .deps import admin_required, current_user, login_required, user_payload
+from .deps import (
+    admin_required,
+    current_user,
+    login_required,
+    start_session,
+    user_payload,
+)
 
 bp = Blueprint("api", __name__)
 
@@ -75,8 +84,7 @@ def register():
         body.get("name", ""),
         body.get("password", ""),
     )
-    session.clear()
-    session["uid"] = user.id
+    start_session(user)
     return _ok(user_payload(user)), 201
 
 
@@ -86,9 +94,8 @@ def login():
     user = auth_svc.authenticate(
         get_db(), body.get("student_no", ""), body.get("password", "")
     )
-    # 登录成功后换发会话，防止会话固定攻击
-    session.clear()
-    session["uid"] = user.id
+    # 登录成功后换发会话，防止会话固定攻击；同时写入会话版本号供后续比对。
+    start_session(user)
     return _ok(user_payload(user))
 
 
@@ -107,13 +114,24 @@ def me():
 @bp.post("/password")
 @login_required
 def change_password():
+    """改密码。
+
+    改密会让所有**其它**设备上的会话失效（`token_version` +1）。但正在
+    改密的这台设备不该被自己踢下线 —— 所以这里把服务层返回的新版本号
+    写回当前会话，用户改完密码还是登录状态。
+
+    服务层还可能抛 `too_many_attempts` 以外的 `weak_password` /
+    `old_password_wrong`，由 `factory.py` 的错误处理器统一转成 JSON。
+    """
     body = _json_body()
-    auth_svc.change_password(
+    user = current_user()
+    new_version = auth_svc.change_password(
         get_db(),
-        current_user().id,
+        user.id,
         body.get("old_password", ""),
         body.get("new_password", ""),
     )
+    session["tv"] = new_version
     return _ok()
 
 
@@ -198,6 +216,9 @@ def create_booking():
 @login_required
 def list_bookings():
     include_closed = request.args.get("all") in {"1", "true", "yes"}
+    # 状态筛选：`?status=cancelled`。和 `all=1` 同时给时 status 优先
+    # （用户明确要看某一种状态，不该被「默认隐藏已结束」的规则挡掉）。
+    status = request.args.get("status") or None
     # 分页：page 从 1 开始，per_page 上限 100 防止有人要一万条
     page = _as_int(request.args.get("page", 1), "页码", minimum=1, maximum=10**6)
     per_page = _as_int(request.args.get("per_page", 20), "每页数量", minimum=1, maximum=100)
@@ -205,6 +226,7 @@ def list_bookings():
         get_db(),
         current_user().id,
         include_closed=include_closed,
+        status=status,
         limit=per_page,
         offset=(page - 1) * per_page,
     )
@@ -435,11 +457,21 @@ def set_room_active(room_id: int):
 @bp.post("/admin/release-expired")
 @admin_required
 def release_expired():
-    """手动跑一次定时任务（释放超时未签到 + 结束已签到的）。"""
+    """手动跑一次定时任务（释放超时未签到 + 结束已签到的 + 清过期失败记录）。
+
+    这里必须和 `scripts/release_expired.py` 做**同样三件事**。以前只做前
+    两件，于是「点按钮试一下」和「等定时任务跑」结果不同：管理员在后台
+    点完发现 `login_attempt` 还在长，会合理地以为清理没生效。
+
+    清理失败记录不影响正确性（查询自带时间下界），所以它失败不该连累
+    前两个动作。但也不该静默吞掉 —— 一旦吞了，以后真出问题没人能发现。
+    因此把结果一并回传，让调用方看到它到底是 0 还是 N。
+    """
     db = get_db()
     released = booking_svc.release_expired(db)
     completed = booking_svc.complete_finished(db)
-    return _ok({"released": released, "completed": completed})
+    purged = auth_svc.purge_old_attempts(db)
+    return _ok({"released": released, "completed": completed, "purged": purged})
 
 
 @bp.get("/admin/stats")
@@ -462,3 +494,116 @@ def stats():
     # 已释放的也列出来，管理员才不会觉得「总数怎么和有效数对不上」。
     data["settings"] = booking_svc.current_settings(db)
     return _ok(data)
+
+
+# --------------------------------------------------------------------------
+# 管理：预约查询与导出
+# --------------------------------------------------------------------------
+
+def _admin_filters() -> dict:
+    """从 query string 里取管理端的筛选条件（查询与导出共用）。"""
+    room_id = request.args.get("room_id")
+    return {
+        "day": request.args.get("day") or None,
+        "room_id": (
+            _as_int(room_id, "房间编号", minimum=1, maximum=10**9)
+            if room_id not in (None, "")
+            else None
+        ),
+        "status": request.args.get("status") or None,
+        "keyword": request.args.get("q") or None,
+    }
+
+
+@bp.get("/admin/bookings")
+@admin_required
+def admin_list_bookings():
+    """管理端全量预约查询，支持按日期 / 房间 / 状态 / 关键字筛选并分页。
+
+    `q` 同时匹配学号、姓名、预约码。以前管理员只能看统计数字，要查具体
+    某条预约得直接开数据库，这个接口补上了这块。
+    """
+    filters = _admin_filters()
+    page = _as_int(request.args.get("page", 1), "页码", minimum=1, maximum=10**6)
+    per_page = _as_int(request.args.get("per_page", 20), "每页数量", minimum=1, maximum=100)
+    items, total = booking_svc.list_bookings(
+        get_db(),
+        **filters,
+        limit=per_page,
+        offset=(page - 1) * per_page,
+    )
+    return _ok(
+        {
+            "items": items,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "pages": max(1, (total + per_page - 1) // per_page),
+        }
+    )
+
+
+def _csv_safe(value: str) -> str:
+    """防 CSV 注入：把以公式字符开头的单元格前缀一个单引号。
+
+    这不是洁癖。CSV 里一个以 `=`、`+`、`-`、`@` 开头的单元格，用 Excel
+    打开时会被当成公式执行；`=HYPERLINK(...)` 这类写法能让导出的文件在
+    别人机器上发请求。姓名是用户自己填的，所以这条路径完全可控于攻击者：
+    注册一个名字叫 `=1+1` 的账号，管理员导出后打开表格就会看到
+    `#NAME?`，更糟的写法可以直接外带数据。
+
+    `-` 也要处理：虽然负数很常见，但我们的数值列都是自己生成的，
+    CSV 里根本不存在负数字段，所以一律加前缀不会误伤。
+    """
+    text = "" if value is None else str(value)
+    if text[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        return "'" + text
+    return text
+
+
+@bp.get("/admin/bookings.csv")
+@admin_required
+def export_bookings_csv():
+    """把（筛选后的）预约按当前条件导出为 CSV。
+
+    用 `\\ufeff` BOM 开头：Excel 在中文 Windows 上默认按 GBK 解释 CSV，
+    没有 BOM 会满屏乱码。BOM 是唯一能让 Excel「双击就正确」的办法。
+
+    文件名放在 `Content-Disposition` 里，用 RFC 5987 的 `filename*`
+    传 UTF-8 中文名，同时给一个纯 ASCII 的 `filename` 兜底给老客户端。
+    不这么做的话，含中文的文件名在部分浏览器里会变成乱码甚至被截断。
+    """
+    filters = _admin_filters()
+    rows = booking_svc.export_rows(get_db(), **filters)
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(booking_svc.EXPORT_HEADERS)
+    for row in rows:
+        writer.writerow([_csv_safe(cell) for cell in row])
+
+    # BOM 必须写在最前面，且必须是 unicode 字符串（Flask 会按 UTF-8 编码）。
+    payload = "\ufeff" + buffer.getvalue()
+    stamp = date.today().strftime("%Y%m%d")
+    ascii_name = f"bookings-{stamp}.csv"
+    utf8_name = f"预约记录-{stamp}.csv"
+    disposition = (
+        f"attachment; filename=\"{ascii_name}\"; "
+        f"filename*=UTF-8''{quote(utf8_name)}"
+    )
+
+    return Response(
+        payload,
+        # 只给 `text/csv` 不带 charset：Flask 见到带 charset 的 mimetype 会再
+        # 追加一次，响应头变成 `text/csv; charset=utf-8; charset=utf-8`。
+        # 重复参数在浏览器上没错，但严格校验响应头的工具会判定格式非法。
+        mimetype="text/csv",
+        headers={
+            # 显式声明编码：不写的话部分浏览器按系统编码猜，中文会乱码。
+            # BOM 已经保证了编码可识别，这里只是把话说清楚。
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": disposition,
+            # 导出会带出全部人的学号姓名，绝不能被中间层缓存下来。
+            "Cache-Control": "no-store",
+        },
+    )

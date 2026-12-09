@@ -14,9 +14,12 @@ const state = {
   totalBookings: 0,
   pages: 1,
   page: 1,
+  // 管理端查询的独立分页状态，和「我的预约」互不干扰。
+  query: { page: 1, perPage: 20, total: 0, pages: 1, filters: {} },
 };
 
 const PAGE_SIZE = 20;
+const QUERY_PAGE_SIZE = 20;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -37,6 +40,17 @@ async function api(method, path, body) {
   }
   if (!res.ok || !payload.ok) {
     const msg = payload?.error || `请求失败（${res.status}）`;
+    // 会话失效（改密码后其它设备被踢、cookie 过期）统一在这里处理：
+    // 回到登录页，而不是让每个调用点各弹一次 toast。以前没有这条，
+    // 被踢下线的人看到的是一连串「请先登录」，却还停在主界面点不动。
+    if (payload?.code === 'login_required' && state.user) {
+      state.user = null;
+      boot();
+      toast('登录已失效，请重新登录', 'error');
+      const err = new Error(msg);
+      err.code = payload.code;
+      throw err;
+    }
     const err = new Error(msg);
     err.code = payload?.code;
     throw err;
@@ -106,19 +120,23 @@ function renderGrid() {
       } else if (slot.full) {
         cls += ' full';
         stateText = '已满';
+      } else if (slot.mine) {
+        // 已经约了这时段就不该再给可点的样式：「可约」的按钮点下去必然
+        // 报 duplicate_period，等于故意让用户撞一次错误。分到独立分支里
+        // 而不是在下面加个标记，是为了让「已约」优先于「剩 N 座」——
+        // 否则会出现「剩 5 座 · 已约」这种看了不知道要不要点的格子。
+        cls += ' mine';
+        stateText = '已约';
       } else {
         cls += ' available';
         stateText = `剩 ${slot.capacity - slot.booked}`;
         btn.addEventListener('click', () => book(room.room_id, slot.period));
       }
-      // 「已约」标记来自服务端，不能用分页后的预约列表反推
-      if (slot.mine) {
-        cls += ' mine';
-        stateText += ' · 已约';
-      }
       btn.className = cls;
       btn.append(el('span', 'state', stateText));
-      btn.disabled = slot.closed || slot.full;
+      // 已约的格子同样禁用：点击事件上面根本没绑，不禁用只是让它看起来
+      // 能按，按下去没反应反而更像 bug。
+      btn.disabled = slot.closed || slot.full || slot.mine;
       slots.append(btn);
     }
     row.append(slots);
@@ -131,7 +149,11 @@ function renderBookings(payload) {
   box.replaceChildren();
 
   if (!state.bookings.length) {
-    box.append(el('div', 'empty', '还没有预约。'));
+    // 空态文案要说清楚「是没约过」还是「筛掉了」，否则用户看到空白会以为
+    // 预约丢了。默认只显示有效预约时，历史记录是看不见的。
+    const filtered = $('#booking-status').value !== '';
+    box.append(el('div', 'empty',
+      filtered ? '这个状态下没有预约记录。' : '还没有预约。'));
     return;
   }
 
@@ -146,7 +168,8 @@ function renderBookings(payload) {
     const item = el('div', 'booking');
     const left = el('div');
     left.append(el('span', 'code', b.code));
-    left.append(el('span', 'status', `  ${b.room_name} · ${b.day} ${String(b.period).padStart(2, '0')}:00-${String(b.period + 1).padStart(2, '0')}:00 · ${STATUS[b.status] || b.status}`));
+    left.append(el('span', 'status',
+      `  ${b.room_name} · ${b.day} ${String(b.period).padStart(2, '0')}:00-${String(b.period + 1).padStart(2, '0')}:00 · ${STATUS[b.status] || b.status}`));
     item.append(left);
 
     if (b.status === 'confirmed') {
@@ -247,12 +270,15 @@ async function loadDays() {
 }
 
 async function refresh() {
-  const all = $('#show-all').checked;
+  const status = $('#booking-status').value;
   const qs = new URLSearchParams({
     page: String(state.page),
     per_page: String(PAGE_SIZE),
   });
-  if (all) qs.set('all', '1');
+  // 选了具体状态就用 status 精确筛（服务端会让它优先于 all）；
+  // 「全部记录」这一项值为空字符串，此时用 all=1 表示连带历史一起取。
+  if (status) qs.set('status', status);
+  else qs.set('all', '1');
 
   const [avail, bookings] = await Promise.all([
     api('GET', `/api/availability?day=${encodeURIComponent(state.day)}`),
@@ -274,9 +300,13 @@ async function refreshAdmin() {
     const stats = await api('GET', '/api/admin/stats');
     const box = $('#admin-stats');
     box.replaceChildren();
+    // 后端返回六个口径，这里必须全部显示。以前只渲染前四项，已完成和
+    // 已释放的数拿不到，管理员看到「累计 100 / 有效 12」会以为数据坏了。
     const items = [
       ['有效预约', stats.active_bookings],
       ['累计预约', stats.total_bookings],
+      ['已完成', stats.completed_bookings],
+      ['已释放', stats.released_bookings],
       ['注册用户', stats.users],
       ['房间数', stats.rooms],
     ];
@@ -292,10 +322,23 @@ async function refreshAdmin() {
   }
   await renderAdminRooms();
   await refreshSettings();
+  await refreshQuery();
 }
 
 function renderAdminVisibility() {
   $('#admin-card').classList.toggle('hidden', !state.user?.is_admin);
+  $('#admin-query-card').classList.toggle('hidden', !state.user?.is_admin);
+}
+
+// 本地日期（YYYY-MM-DD）。不能用 `toISOString()`：那是 UTC，东八区
+// 凌晨 0 点到 8 点之间会算成「昨天」。无参数的 `new Date()` 加上下面的
+// 手工拼接取的是浏览器本地时间，才是用户以为的「今天」。
+function localDay(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
 async function renderAdminRooms() {
@@ -318,7 +361,25 @@ async function renderAdminRooms() {
     closeSelect.value = previous;
   }
 
-  $('#close-day').value = state.day || new Date().toISOString().slice(0, 10);
+  // 查询表单的房间下拉框要**包含停用的房间**：查历史预约时，那个房间
+  // 可能已经停用了，用 active 过滤的话就永远查不到它的记录。
+  const querySelect = $('#query-room');
+  const queryPrevious = querySelect.value;
+  querySelect.replaceChildren();
+  const anyRoom = el('option', '', '全部房间');
+  anyRoom.value = '';
+  querySelect.append(anyRoom);
+  for (const room of rooms) {
+    const opt = el('option', '',
+      `${room.name}（${room.building || '未标注'}）${room.active ? '' : ' · 已停用'}`);
+    opt.value = String(room.id);
+    querySelect.append(opt);
+  }
+  if (queryPrevious && rooms.some((r) => String(r.id) === queryPrevious)) {
+    querySelect.value = queryPrevious;
+  }
+
+  $('#close-day').value = state.day || localDay();
 
   if (!rooms.length) {
     box.append(el('div', 'empty', '还没有房间。'));
@@ -406,6 +467,9 @@ function bindAdmin() {
       const res = await api('POST', '/api/admin/release-expired');
       const parts = [`释放 ${res.released} 条超时预约`];
       if (res.completed) parts.push(`结束 ${res.completed} 条已签到预约`);
+      // 清理条数固定显示（哪怕是 0）：管理员点这个按钮就是为了确认
+      // 「定时任务做的事到底生效没有」，隐藏 0 会让人以为这一步没跑。
+      parts.push(`清理 ${res.purged} 条过期登录失败记录`);
       toast(parts.join('，'), 'ok');
       await refresh();
       await refreshAdmin();
@@ -475,6 +539,163 @@ function bindAdmin() {
   });
 }
 
+
+// ---------------------------------------------------------------- 管理：预约查询
+
+const QUERY_COLUMNS = [
+  ['code', '预约码'],
+  ['day', '日期'],
+  ['period', '时段'],
+  ['room_name', '房间'],
+  ['student_no', '学号'],
+  ['user_name', '姓名'],
+  ['status', '状态'],
+];
+
+const STATUS_CLASS = {
+  confirmed: 'st-confirmed',
+  cancelled: 'st-cancelled',
+  released: 'st-released',
+  completed: 'st-completed',
+};
+
+const STATUS_TEXT_ADMIN = {
+  confirmed: '已确认',
+  cancelled: '已取消',
+  released: '已释放',
+  completed: '已完成',
+};
+
+function readQueryFilters() {
+  const form = $('#admin-query-form');
+  const fd = new FormData(form);
+  const filters = {};
+  for (const key of ['day', 'room_id', 'status', 'q']) {
+    const value = String(fd.get(key) || '').trim();
+    if (value) filters[key] = value;
+  }
+  return filters;
+}
+
+function querySearchParams(filters) {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) qs.set(key, value);
+  return qs;
+}
+
+async function refreshQuery(page = state.query.page) {
+  if (!state.user?.is_admin) return;
+  const filters = state.query.filters;
+  const qs = querySearchParams(filters);
+  qs.set('page', String(page));
+  qs.set('per_page', String(QUERY_PAGE_SIZE));
+
+  let data;
+  try {
+    data = await api('GET', `/api/admin/bookings?${qs}`);
+  } catch (err) {
+    toast(err.message, 'error');
+    return;
+  }
+
+  state.query.page = data.page;
+  state.query.total = data.total;
+  state.query.pages = data.pages;
+
+  const summary = $('#query-summary');
+  const conditions = [];
+  if (filters.day) conditions.push(`日期 ${filters.day}`);
+  if (filters.room_id) {
+    const name = $('#query-room').selectedOptions[0]?.textContent || filters.room_id;
+    conditions.push(`房间 ${name}`);
+  }
+  if (filters.status) conditions.push(`状态 ${STATUS_TEXT_ADMIN[filters.status] || filters.status}`);
+  if (filters.q) conditions.push(`关键字「${filters.q}」`);
+  summary.textContent = conditions.length
+    ? `筛选：${conditions.join('，')} —— 共 ${data.total} 条`
+    : `全部预约共 ${data.total} 条`;
+
+  const wrap = $('#query-table');
+  wrap.replaceChildren();
+  if (!data.items.length) {
+    wrap.append(el('div', 'empty', '没有符合条件的预约。'));
+    $('#query-pager').replaceChildren();
+    return;
+  }
+
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const [, label] of QUERY_COLUMNS) headRow.append(el('th', '', label));
+  thead.append(headRow);
+  table.append(thead);
+
+  const tbody = document.createElement('tbody');
+  for (const item of data.items) {
+    const tr = document.createElement('tr');
+    for (const [key] of QUERY_COLUMNS) {
+      if (key === 'period') {
+        const td = el('td', 'mono',
+          `${String(item.period).padStart(2, '0')}:00-${String(item.period + 1).padStart(2, '0')}:00`);
+        tr.append(td);
+        continue;
+      }
+      if (key === 'status') {
+        const td = el('td', STATUS_CLASS[item.status] || '',
+          STATUS_TEXT_ADMIN[item.status] || item.status);
+        tr.append(td);
+        continue;
+      }
+      const className = key === 'code' ? 'mono' : '';
+      tr.append(el('td', className, String(item[key] ?? '')));
+    }
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  wrap.append(table);
+
+  const pager = $('#query-pager');
+  pager.replaceChildren();
+  if (data.pages > 1) {
+    const prev = el('button', 'ghost', '上一页');
+    prev.disabled = data.page <= 1;
+    prev.addEventListener('click', () => refreshQuery(data.page - 1));
+    const next = el('button', 'ghost', '下一页');
+    next.disabled = data.page >= data.pages;
+    next.addEventListener('click', () => refreshQuery(data.page + 1));
+    pager.append(prev);
+    pager.append(el('span', 'pageinfo', `${data.page} / ${data.pages}`));
+    pager.append(next);
+  }
+}
+
+function bindQuery() {
+  $('#admin-query-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    state.query.filters = readQueryFilters();
+    refreshQuery(1).catch((err) => toast(err.message, 'error'));
+  });
+
+  $('#query-reset').addEventListener('click', () => {
+    $('#admin-query-form').reset();
+    state.query.filters = {};
+    refreshQuery(1).catch((err) => toast(err.message, 'error'));
+  });
+
+  $('#export-btn').addEventListener('click', () => {
+    // 导出用「当前筛选条件」，而不是上一次点查询时的条件 —— 用户改完
+    // 筛选直接点导出，期望的显然是眼前这组条件。
+    const filters = readQueryFilters();
+    const qs = querySearchParams(filters);
+    // 用 location.assign 而不是 fetch：这是文件下载，交给浏览器处理
+    // 才能触发「保存到磁盘」，用 fetch 拿到 blob 再存反而多一步且
+    // 大文件会占内存。同源请求会自动带上会话 cookie。
+    window.location.assign(`/api/admin/bookings.csv?${qs}`);
+  });
+
+  // 筛选条件变化时不自动查询，避免每改一个下拉框就打一次接口。
+  // 明确按「查询」才发请求，行为可预期。
+}
 
 function boot() {
   renderUser();
@@ -558,6 +779,7 @@ async function init() {
   bindTabs();
   bindForms();
   bindAdmin();
+  bindQuery();
 
   $('#day-select').addEventListener('change', (e) => {
     state.day = e.target.value;
@@ -567,7 +789,7 @@ async function init() {
   $('#refresh-btn').addEventListener('click', () => {
     refresh().catch((err) => toast(err.message, 'error'));
   });
-  $('#show-all').addEventListener('change', () => {
+  $('#booking-status').addEventListener('change', () => {
     state.page = 1; // 过滤条件变了，旧页码可能已越界
     refresh().catch((err) => toast(err.message, 'error'));
   });

@@ -132,12 +132,17 @@ def test_login_unknown_user_same_error(client):
 
 
 def test_duplicate_student_no_rejected(client):
+    """学号重复是「和已有记录冲突」，必须 409 而不是 500。
+
+    以前这里返回 400，和 `room_name_taken` 的 409 不一致 —— 同一个
+    「唯一约束被撞」的语义被分成了两个状态码，前端要写两套分支。
+    """
     register_user(client, "2021101")
     resp = client.post(
         "/api/register",
         json={"student_no": "2021101", "name": "李四", "password": "password123"},
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 409
     assert resp.get_json()["code"] == "student_no_taken"
 
 
@@ -910,3 +915,532 @@ def test_hold_minutes_controls_release_grace(app, conn, room):
     ).fetchone()
     assert status["status"] == "released"
     assert status["close_reason"] == "no_checkin"
+
+
+# ---------------------------------------------------------------- 取消时间限制
+
+def test_cancel_rejected_once_slot_has_started(app, conn, room):
+    """时段开始后不能再取消。
+
+    以前任何时刻都能取消，结果是：早上 8 点的时段，10 点的同学还能点
+    「取消」把名额还回来 —— 可那个时段早已过去，还回来的额度谁也用不上，
+    却让统计里多出一条「主动取消」，掩盖了真正该负责的「没签到」。
+    释放逻辑本来就按「没签到」处理，取消必须让位给它。
+    """
+    from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    c = _make_admin(app, conn)
+    day = _future(1)
+    created = c.post(
+        "/api/bookings", json={"room_id": room, "day": day, "period": 9}
+    ).get_json()["data"]
+    user_id = conn.execute(
+        "SELECT user_id FROM booking WHERE id = ?", (created["id"],)
+    ).fetchone()["user_id"]
+
+    start = datetime.combine(date.fromisoformat(day), time(9, 0))
+
+    # 开始前 1 分钟还能取消
+    booking_svc.cancel(conn, user_id, created["id"], now=start - timedelta(minutes=1))
+
+    # 重新建一条，验证开始之后确实拦得住
+    created2 = c.post(
+        "/api/bookings", json={"room_id": room, "day": day, "period": 10}
+    ).get_json()["data"]
+    start2 = datetime.combine(date.fromisoformat(day), time(10, 0))
+
+    # 恰好开始那一刻也算已开始（>= 而非 >），边界不能留缝
+    for moment in (start2, start2 + timedelta(seconds=1)):
+        with pytest.raises(booking_svc.BookingError) as excinfo:
+            booking_svc.cancel(conn, user_id, created2["id"], now=moment)
+        assert excinfo.value.code == "cancel_too_late"
+
+
+def test_cancel_too_late_is_409_not_500(app, conn, room):
+    """错误码要映射成 409，且给出能照着做的提示。"""
+    c = _make_admin(app, conn)
+    day = _future(1)
+    created = c.post(
+        "/api/bookings", json={"room_id": room, "day": day, "period": 9}
+    ).get_json()["data"]
+
+    # 把这条预约挪到今天 0 点开始 —— 无论如何都已经过去了
+    with conn:
+        conn.execute(
+            "UPDATE booking SET day = ?, period = 0 WHERE id = ?",
+            (date.today().isoformat(), created["id"]),
+        )
+
+    resp = c.delete(f"/api/bookings/{created['id']}")
+    assert resp.status_code == 409, resp.get_json()
+    body = resp.get_json()
+    assert body["code"] == "cancel_too_late"
+    assert "签到" in body["error"]
+
+
+# ---------------------------------------------------------------- 预约状态筛选
+
+def test_list_bookings_status_filter(app, conn, room):
+    """`status` 参数要精确筛选，且和 `all=1` 能叠加。"""
+    c = _make_admin(app, conn)
+    c.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+    booked = c.post(
+        "/api/bookings", json={"room_id": room, "day": _future(1), "period": 10}
+    ).get_json()["data"]
+    assert c.delete(f"/api/bookings/{booked['id']}").status_code == 200
+
+    only_cancelled = c.get("/api/bookings?all=1&status=cancelled").get_json()["data"]
+    assert [b["status"] for b in only_cancelled["items"]] == ["cancelled"]
+    assert only_cancelled["total"] == 1
+
+    only_confirmed = c.get("/api/bookings?status=confirmed").get_json()["data"]
+    assert only_confirmed["total"] == 1
+    assert all(b["status"] == "confirmed" for b in only_confirmed["items"])
+
+    # 不带 status、不带 all：默认只看有效预约
+    default = c.get("/api/bookings").get_json()["data"]
+    assert [b["status"] for b in default["items"]] == ["confirmed"]
+
+
+def test_list_bookings_rejects_bad_status(app, conn):
+    """非法状态值要 400，而不是静默返回空列表。"""
+    c = _make_admin(app, conn)
+    resp = c.get("/api/bookings?status=whatever")
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_request"
+
+
+# ---------------------------------------------------------------- 管理端查询
+
+def test_admin_bookings_lists_everyone(app, conn, room):
+    """管理端查询要看到所有人的预约，带学号和姓名。"""
+    admin = _make_admin(app, conn)
+    other = app.test_client()
+    info = register_user(other, "2021200", "李四")
+    other.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 11})
+
+    data = admin.get("/api/admin/bookings").get_json()["data"]
+    assert data["total"] == 1
+    item = data["items"][0]
+    assert item["student_no"] == "2021200"
+    assert item["user_name"] == "李四"
+    assert item["room_name"] == "A101"
+    assert item["period"] == 11
+    # 学生本人的列表接口拿不到别人的记录，管理端必须能
+    assert other.get("/api/bookings?all=1").get_json()["data"]["total"] == 1
+    assert info["student_no"] == "2021200"
+
+
+def test_admin_bookings_filters(app, conn, room, big_room):
+    """日期/房间/状态/关键字四个筛选要能组合。"""
+    admin = _make_admin(app, conn)
+    other = app.test_client()
+    register_user(other, "2021300", "王五")
+    other.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+    other.post("/api/bookings", json={"room_id": big_room, "day": _future(2), "period": 9})
+
+    by_room = admin.get(f"/api/admin/bookings?room_id={big_room}").get_json()["data"]
+    assert by_room["total"] == 1
+    assert by_room["items"][0]["room_name"] == "B201"
+
+    by_day = admin.get(f"/api/admin/bookings?day={_future(1)}").get_json()["data"]
+    assert by_day["total"] == 1
+
+    by_status = admin.get("/api/admin/bookings?status=confirmed").get_json()["data"]
+    assert by_status["total"] == 2
+
+    by_keyword = admin.get("/api/admin/bookings?q=王五").get_json()["data"]
+    assert by_keyword["total"] == 2
+
+    nothing = admin.get("/api/admin/bookings?q=不存在的人").get_json()["data"]
+    assert nothing["total"] == 0
+    assert nothing["items"] == []
+
+
+def test_admin_bookings_keyword_escapes_like_wildcards(app, conn, room):
+    """`%` 和 `_` 必须当字面量，不能当成 LIKE 通配符。
+
+    不转义的话，搜「_」会把所有记录都匹配出来，看着像「搜索没生效」。
+    """
+    admin = _make_admin(app, conn)
+    other = app.test_client()
+    register_user(other, "2021400", "赵六")
+    other.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+
+    assert admin.get("/api/admin/bookings?q=%25").get_json()["data"]["total"] == 0
+    assert admin.get("/api/admin/bookings?q=_").get_json()["data"]["total"] == 0
+    # 正常关键字仍然能搜到
+    assert admin.get("/api/admin/bookings?q=赵六").get_json()["data"]["total"] == 1
+
+
+def test_admin_bookings_pagination(app, conn, big_room):
+    """分页要真的切片，且总数是全量而不是当前页。"""
+    admin = _make_admin(app, conn)
+    other = app.test_client()
+    register_user(other, "2021500", "孙七")
+    for period in range(8, 13):
+        resp = other.post(
+            "/api/bookings",
+            json={"room_id": big_room, "day": _future(1), "period": period},
+        )
+        assert resp.status_code == 201, resp.get_json()
+
+    first = admin.get("/api/admin/bookings?per_page=2&page=1").get_json()["data"]
+    assert len(first["items"]) == 2
+    assert first["total"] == 5
+    assert first["pages"] == 3
+
+    last = admin.get("/api/admin/bookings?per_page=2&page=3").get_json()["data"]
+    assert len(last["items"]) == 1
+
+    # 越界页返回空列表而不是 500
+    over = admin.get("/api/admin/bookings?per_page=2&page=99").get_json()["data"]
+    assert over["items"] == []
+    assert over["total"] == 5
+
+
+def test_admin_bookings_requires_admin(client):
+    register_user(client, "2021600")
+    assert client.get("/api/admin/bookings").status_code == 403
+    assert client.get("/api/admin/bookings.csv").status_code == 403
+
+
+# ---------------------------------------------------------------- CSV 导出
+
+def _parse_csv(text: str) -> list[list[str]]:
+    import csv
+    import io
+
+    return list(csv.reader(io.StringIO(text)))
+
+
+def test_export_csv_has_bom_and_headers(app, conn, room):
+    """导出必须带 BOM，否则 Excel 打开是乱码。"""
+    admin = _make_admin(app, conn)
+    admin.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+
+    resp = admin.get("/api/admin/bookings.csv")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/csv"
+
+    raw = resp.get_data()
+    assert raw.startswith(b"\xef\xbb\xbf"), "缺少 UTF-8 BOM，Excel 会按 GBK 解码"
+
+    from app.services import booking as booking_svc
+
+    rows = _parse_csv(raw.decode("utf-8-sig"))
+    assert tuple(rows[0]) == booking_svc.EXPORT_HEADERS
+    assert len(rows) == 2
+    assert rows[1][3] == "A101"
+
+
+def test_export_csv_repeats_header_and_filename(app, conn, room):
+    """`Content-Disposition` 要同时给 ASCII 兜底名和 UTF-8 名。"""
+    admin = _make_admin(app, conn)
+    admin.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+
+    resp = admin.get("/api/admin/bookings.csv")
+    disposition = resp.headers["Content-Disposition"]
+    assert "attachment" in disposition
+    assert "filename*=UTF-8''" in disposition
+    # 中文文件名不能直接裸写进 header，必须是百分号编码
+    assert "\\u9884\\u7ea6" not in disposition
+    assert resp.headers["Cache-Control"] == "no-store"
+
+
+def test_export_csv_neutralises_formula_injection(app, conn, room):
+    """以 `=`/`+`/`-`/`@` 开头的单元格要转义。
+
+    Excel 会把 `=cmd|...` 当公式执行，这是 CSV 注入。学号、姓名都是
+    用户可控输入，必须挡住。
+    """
+    admin = _make_admin(app, conn)
+    evil = app.test_client()
+    register_user(evil, "2021700", "=1+1")
+    evil.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+
+    resp = admin.get("/api/admin/bookings.csv")
+    rows = _parse_csv(resp.get_data().decode("utf-8-sig"))
+    name_cell = rows[1][6]
+    assert name_cell == "'=1+1", f"公式没被转义：{name_cell!r}"
+
+
+def test_export_csv_applies_filters(app, conn, room, big_room):
+    """导出用的是筛选条件，不是全量。"""
+    admin = _make_admin(app, conn)
+    other = app.test_client()
+    register_user(other, "2021800", "周八")
+    other.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+    other.post("/api/bookings", json={"room_id": big_room, "day": _future(2), "period": 9})
+
+    full = admin.get("/api/admin/bookings.csv")
+    assert len(_parse_csv(full.get_data().decode("utf-8-sig"))) == 3  # 表头 + 2 行
+
+    filtered = admin.get(f"/api/admin/bookings.csv?room_id={big_room}")
+    rows = _parse_csv(filtered.get_data().decode("utf-8-sig"))
+    assert len(rows) == 2
+    assert rows[1][3] == "B201"
+
+
+def test_export_csv_empty_is_valid(app, conn):
+    """没有数据时也要是一份能打开的 CSV，只有表头。"""
+    admin = _make_admin(app, conn)
+    resp = admin.get("/api/admin/bookings.csv")
+    assert resp.status_code == 200
+    rows = _parse_csv(resp.get_data().decode("utf-8-sig"))
+    assert len(rows) == 1
+
+
+# ---------------------------------------------------------------- 改密踢下线
+
+def test_change_password_invalidates_other_sessions(app, conn):
+    """改密后其它设备上的会话必须失效。"""
+    c = app.test_client()
+    register_user(c, "2021901", "钱九")
+
+    # 另一台「设备」：同一个应用、独立的 cookie jar
+    other = app.test_client()
+    assert other.post(
+        "/api/login", json={"student_no": "2021901", "password": "password123"}
+    ).status_code == 200
+    assert other.get("/api/me").get_json()["data"] is not None
+
+    assert c.post(
+        "/api/password",
+        json={"old_password": "password123", "new_password": "newpassword456"},
+    ).status_code == 200
+
+    # 改密的那台自己还在线
+    assert c.get("/api/me").get_json()["data"] is not None
+    # 另一台被踢：`/api/me` 本身不套登录校验，未登录时返回 200 + data=null，
+    # 所以这里断言的是「认不出用户了」，不是状态码。
+    assert other.get("/api/me").get_json()["data"] is None
+    # 被踢的会话连业务接口也调不动
+    assert other.get("/api/bookings").status_code == 401
+    # 用新密码能重新登录，旧密码不行
+    assert other.post(
+        "/api/login", json={"student_no": "2021901", "password": "password123"}
+    ).status_code == 401
+    assert other.post(
+        "/api/login", json={"student_no": "2021901", "password": "newpassword456"}
+    ).status_code == 200
+
+
+def test_change_password_rejects_wrong_old(app, conn):
+    """原密码打错不能把会话踢掉 —— 否则输错一次就得重新登录。"""
+    c = app.test_client()
+    register_user(c, "2021902", "吴十")
+
+    resp = c.post(
+        "/api/password",
+        json={"old_password": "wrongone", "new_password": "newpassword456"},
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "old_password_wrong"
+    # 会话还活着
+    assert c.get("/api/me").get_json()["data"] is not None
+
+
+def test_change_password_is_not_weak(app, conn):
+    """新密码不能太短，也不能和原密码一样。"""
+    c = app.test_client()
+    register_user(c, "2021903", "郑一")
+
+    short = c.post(
+        "/api/password",
+        json={"old_password": "password123", "new_password": "short"},
+    )
+    assert short.status_code == 400
+    assert short.get_json()["code"] == "weak_password"
+
+    same = c.post(
+        "/api/password",
+        json={"old_password": "password123", "new_password": "password123"},
+    )
+    assert same.status_code == 400
+    assert same.get_json()["code"] == "weak_password"
+
+
+# ---------------------------------------------------------------- 登录节流
+
+def test_login_throttled_after_repeated_failures(app, conn):
+    """连续输错要锁定，且锁定期间**正确密码也进不去**。
+
+    只拦密码错误是没用的 —— 攻击者不需要知道密码对不对，他只需要
+    不停地猜。锁定的意义在于让「继续猜」这件事本身不可能。
+    """
+    c = app.test_client()
+    register_user(c, "2022001", "冯二")
+
+    # 前 4 次是普通的「密码错」，第 5 次撞到阈值，当场告知已被锁定
+    for i in range(4):
+        resp = c.post(
+            "/api/login", json={"student_no": "2022001", "password": "wrongpass"}
+        )
+        assert resp.status_code == 401, f"第 {i + 1} 次不该被锁"
+        assert resp.get_json()["code"] == "bad_credentials"
+
+    fifth = c.post(
+        "/api/login", json={"student_no": "2022001", "password": "wrongpass"}
+    )
+    assert fifth.status_code == 429
+    assert fifth.get_json()["code"] == "too_many_attempts"
+
+    locked = c.post(
+        "/api/login", json={"student_no": "2022001", "password": "password123"}
+    )
+    assert locked.status_code == 429
+    assert locked.get_json()["code"] == "too_many_attempts"
+
+
+def test_login_success_resets_failure_counter(app, conn):
+    """成功登录要清零计数，否则「偶尔错两次」攒到 5 次就被锁。"""
+    c = app.test_client()
+    register_user(c, "2022002", "陈三")
+
+    for _ in range(2):
+        c.post("/api/login", json={"student_no": "2022002", "password": "wrongpass"})
+    assert c.post(
+        "/api/login", json={"student_no": "2022002", "password": "password123"}
+    ).status_code == 200
+
+    # 计数已清零，再错 4 次也不该被锁
+    for _ in range(4):
+        resp = c.post(
+            "/api/login", json={"student_no": "2022002", "password": "wrongpass"}
+        )
+        assert resp.status_code == 401, "旧计数没清零"
+    assert c.post(
+        "/api/login", json={"student_no": "2022002", "password": "password123"}
+    ).status_code == 200
+
+
+def test_login_throttle_window_expires(app, conn):
+    """窗口过期后计数作废，不能永久锁号。"""
+    from datetime import datetime
+    from datetime import timedelta as td
+
+    from app.services import auth as auth_svc
+
+    c = app.test_client()
+    register_user(c, "2022003", "褚四")
+
+    base = datetime(2026, 1, 1, 9, 0)
+    for i in range(5):
+        with pytest.raises(auth_svc.AuthError):
+            auth_svc.authenticate(conn, "2022003", "wrongpass",
+                                  now=base + td(seconds=i))
+
+    with pytest.raises(auth_svc.AuthError) as excinfo:
+        auth_svc.authenticate(conn, "2022003", "password123",
+                              now=base + td(minutes=10))
+    assert excinfo.value.code == "too_many_attempts"
+
+    # 过了 15 分钟窗口，老失败记录不再计数
+    user = auth_svc.authenticate(conn, "2022003", "password123",
+                                 now=base + td(minutes=16))
+    assert user.student_no == "2022003"
+
+
+def test_purge_old_attempts_cleans_up(app, conn):
+    """过期记录要能清掉，否则表会一直长。"""
+    from datetime import datetime
+    from datetime import timedelta as td
+
+    from app.services import auth as auth_svc
+
+    c = app.test_client()
+    register_user(c, "2022004", "卫五")
+    base = datetime(2026, 1, 1, 9, 0)
+    for i in range(3):
+        with pytest.raises(auth_svc.AuthError):
+            auth_svc.authenticate(conn, "2022004", "wrongpass", now=base + td(seconds=i))
+
+    removed = auth_svc.purge_old_attempts(conn, now=base + td(hours=2))
+    assert removed == 3
+    assert auth_svc.purge_old_attempts(conn, now=base + td(hours=2)) == 0
+
+
+def test_admin_release_endpoint_also_purges_attempts(app, conn, room):
+    """后台「立刻跑一次」必须干定时任务干的全部三件事。
+
+    这条路以前漏了清理 `login_attempt`：脚本里有、接口里没有。管理员点
+    按钮验证「清理是否生效」时看到表还在长，会以为功能坏了 —— 而真正的
+    原因只是两条路径做的事不一样。这条测试盯住两边的一致性。
+    """
+    from datetime import datetime
+    from datetime import timedelta as td
+
+    admin = _make_admin(app, conn)
+    admin.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
+
+    # 造 2 条陈旧的失败记录（时间推到窗口之外）
+    stale = datetime.now() - td(hours=5)
+    with conn:
+        conn.executemany(
+            "INSERT INTO login_attempt (student_no, at) VALUES (?, ?)",
+            [("2021999", stale.strftime("%Y-%m-%d %H:%M:%S"))] * 2,
+        )
+
+    data = admin.post("/api/admin/release-expired").get_json()["data"]
+    # 三个计数都要在响应里，前端据此显示「清理 N 条」
+    assert set(data) == {"released", "completed", "purged"}
+    assert data["purged"] == 2
+
+    left = conn.execute("SELECT COUNT(*) FROM login_attempt").fetchone()[0]
+    assert left == 0, "陈旧失败记录没被清掉"
+
+    # 再跑一次必须是 0，不能重复计数
+    again = admin.post("/api/admin/release-expired").get_json()["data"]
+    assert again["purged"] == 0
+
+
+# ---------------------------------------------------------------- 注册校验
+
+@pytest.mark.parametrize(
+    "student_no,reason",
+    [
+        ("123", "太短"),
+        ("1234567890123", "太长"),
+        ("2021 001", "含空格"),
+        ("2021-001", "含标点"),
+    ],
+)
+def test_register_rejects_bad_student_no(client, student_no, reason):
+    resp = client.post(
+        "/api/register",
+        json={"student_no": student_no, "name": "测试", "password": "password123"},
+    )
+    assert resp.status_code == 400, f"{reason}：期望 400，实际 {resp.status_code}"
+    assert resp.get_json()["code"] == "bad_student_no"
+
+
+@pytest.mark.parametrize(
+    "payload,code,reason",
+    [
+        ({"name": ""}, "bad_name", "空姓名"),
+        ({"name": "   "}, "bad_name", "全空格姓名"),
+        ({"name": "x" * 21}, "bad_name", "姓名过长"),
+        ({"password": "short"}, "weak_password", "密码太短"),
+    ],
+)
+def test_register_rejects_bad_fields(client, payload, code, reason):
+    body = {"student_no": "2022100", "name": "正常", "password": "password123"}
+    body.update(payload)
+    resp = client.post("/api/register", json=body)
+    assert resp.status_code == 400, f"{reason}：期望 400，实际 {resp.status_code}"
+    assert resp.get_json()["code"] == code
+
+
+def test_register_duplicate_student_no_is_409(client):
+    """学号重复要 409 而不是 500。"""
+    register_user(client, "2022200")
+    resp = client.post(
+        "/api/register",
+        json={"student_no": "2022200", "name": "另一个", "password": "password123"},
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "student_no_taken"
+

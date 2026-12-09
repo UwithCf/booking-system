@@ -83,6 +83,11 @@ _PERIOD_LABEL_FMT = "{:02d}:00-{:02d}:00"
 SETTING_MAX_ADVANCE_DAYS = "max_advance_days"
 SETTING_HOLD_MINUTES = "hold_minutes"
 
+# 预约状态全集，与 schema.sql 里 `status` 列的 CHECK 保持一致。
+# 放在这里是为了让「状态筛选参数校验」和「导出 CSV」都用同一份定义，
+# 免得以后加状态时漏改一处。
+BOOKING_STATUSES = ("confirmed", "cancelled", "released", "completed")
+
 
 class BookingError(Exception):
     """业务规则拒绝，`code` 供 API 层转成机器可读的错误码。"""
@@ -371,17 +376,45 @@ def _unique_code(conn: sqlite3.Connection) -> str:
 # 取消
 # ---------------------------------------------------------------------------
 
-def cancel(conn: sqlite3.Connection, user_id: int, booking_id: int) -> str:
-    """取消预约并归还名额，返回被取消的预约码。"""
+def cancel(
+    conn: sqlite3.Connection,
+    user_id: int,
+    booking_id: int,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """取消预约并归还名额，返回被取消的预约码。
+
+    时段一旦**开始**就不能再取消（`cancel_too_late`）。这条限制是后补的，
+    原因很实际：不限的话，用户可以占着位置到最后一刻再取消，别人在这
+    期间一直看到「已满」而放弃 —— 座位实际上被浪费了，成本却由别人承担。
+    时段开始之后，正确的操作是签到，不是取消。
+
+    取消的**上限**和释放判据（时段开始 + 宽限期）刻意错开：宽限期之内
+    用户仍可以改成签到，超过宽限期则由定时任务自动释放，任何时刻都有
+    一条出路，不会出现「既不能取消也不能签到，只能干等」的状态。
+    """
+    now = now or datetime.now()
     with transaction(conn):
         row = conn.execute(
-            "SELECT id, code, slot_id, status FROM booking WHERE id = ? AND user_id = ?",
+            "SELECT id, code, slot_id, day, period, status FROM booking "
+            "WHERE id = ? AND user_id = ?",
             (booking_id, user_id),
         ).fetchone()
         if row is None:
             raise BookingError("not_found", "预约不存在")
         if row["status"] != "confirmed":
             raise BookingError("not_cancellable", "该预约已不可取消")
+
+        try:
+            start = _slot_start(row["day"], row["period"])
+        except ValueError:
+            # day 是坏数据时不该让用户彻底卡死，放行取消。
+            start = None
+        if start is not None and now >= start:
+            raise BookingError(
+                "cancel_too_late", "时段已开始，不能再取消；请使用签到"
+            )
 
         conn.execute(
             "UPDATE booking SET status = 'cancelled', closed_at = ?, "
@@ -652,6 +685,7 @@ def list_user_bookings(
     user_id: int,
     *,
     include_closed: bool = False,
+    status: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[dict], int]:
@@ -660,11 +694,24 @@ def list_user_bookings(
     必须分页：一个用户约满一年会有几百条记录，不分页的话接口随使用时间
     变慢，前端一次渲染几百个 DOM 节点也会卡。`total` 单独查一次，前端
     才能算出总页数。
+
+    `include_closed` 和 `status` 是两个不同的问题，都保留：
+    - `include_closed=True`：把已取消/已释放/已完成的也算进来（历史视图）；
+    - `status="cancelled"`：只要某一种状态（前端的状态筛选）。
+    同时给两个时 `status` 优先 —— 用户明确说了要看「已取消」，就不该被
+    「隐藏已结束」的默认值挡掉。以前这个函数没有 `status` 参数，
+    前端想筛也没得筛，只能把几百条全拉下来自己过滤。
     """
-    where = "WHERE b.user_id = ?"
     params: list[object] = [user_id]
-    if not include_closed:
-        where += " AND b.status = 'confirmed'"
+    if status:
+        if status not in BOOKING_STATUSES:
+            raise BookingError("bad_request", "状态参数非法")
+        where = "WHERE b.user_id = ? AND b.status = ?"
+        params.append(status)
+    else:
+        where = "WHERE b.user_id = ?"
+        if not include_closed:
+            where += " AND b.status = 'confirmed'"
 
     total = conn.execute(
         f"SELECT COUNT(*) FROM booking b {where}", params
@@ -691,6 +738,10 @@ def availability(
     `user_id` 非空时每个格子会带上 `mine`：当前用户是否已约了该时段。
     这个标记必须由服务端算，不能让前端从预约列表推 —— 预约列表是分页的，
     第 2 页的预约在前端看不到，会把「已约」错标成「可约」。
+
+    slot 用**一条** SQL 全部取回再按房间分组，而不是在房间循环里逐个
+    房间查。原先的写法是 N+1：9 个房间就是 10 次查询，每个请求多付
+    9 次 SQLite 往返。这个页面每次切日期都会打一次，属于最热的接口。
     """
     validate_day(day, max_advance=max_advance_days(conn))
 
@@ -709,13 +760,21 @@ def availability(
         "SELECT id, name, building, capacity, kind, open_period, close_period "
         "FROM room WHERE active = 1 ORDER BY kind, name"
     ).fetchall()
+
+    # 一次取回当天全部房间的时段行，按 room_id 归组。
+    grouped: dict[int, dict[int, tuple[int, int]]] = {}
+    for s in conn.execute(
+        "SELECT room_id, period, booked_count, closed FROM slot WHERE day = ?",
+        (day,),
+    ):
+        grouped.setdefault(s["room_id"], {})[s["period"]] = (
+            s["booked_count"],
+            s["closed"],
+        )
+
     result = []
     for room in rooms:
-        slots = conn.execute(
-            "SELECT period, booked_count, closed FROM slot WHERE room_id = ? AND day = ?",
-            (room["id"], day),
-        ).fetchall()
-        used = {s["period"]: (s["booked_count"], s["closed"]) for s in slots}
+        used = grouped.get(room["id"], {})
         cells = []
         for period in range(room["open_period"], room["close_period"]):
             booked, closed = used.get(period, (0, 0))
@@ -739,5 +798,176 @@ def availability(
                 "capacity": room["capacity"],
                 "slots": cells,
             }
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 管理端：全量查询与导出
+# ---------------------------------------------------------------------------
+
+def _filter_clause(
+    *,
+    day: str | None,
+    room_id: int | None,
+    status: str | None,
+    keyword: str | None,
+) -> tuple[str, list[object]]:
+    """把管理端的筛选条件拼成 `WHERE ...` 与参数列表。
+
+    查询和导出共用这一份，避免两处各写一遍然后慢慢长歪 —— 比如查询里
+    做了 LIKE 转义、导出里忘了做，导出结果就会比界面上多出几行。
+
+    所有值都走参数绑定；`keyword` 里的 `%` `_` 会被转义成字面量
+    （不转义的话，搜 `a_b` 会连 `axb` 一起匹配上）。
+    """
+    clauses: list[str] = []
+    params: list[object] = []
+    if day:
+        clauses.append("b.day = ?")
+        params.append(day)
+    if room_id is not None:
+        clauses.append("b.room_id = ?")
+        params.append(int(room_id))
+    if status:
+        if status not in BOOKING_STATUSES:
+            raise BookingError("bad_request", "状态参数非法")
+        clauses.append("b.status = ?")
+        params.append(status)
+    if keyword and keyword.strip():
+        escaped = (
+            keyword.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        clauses.append(
+            "(u.student_no LIKE ? ESCAPE '\\' OR u.name LIKE ? ESCAPE '\\' "
+            "OR b.code LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern])
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
+
+
+def list_bookings(
+    conn: sqlite3.Connection,
+    *,
+    day: str | None = None,
+    room_id: int | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """管理端全量预约查询，返回 `(当页记录, 总数)`。
+
+    以前管理端只有「统计数字」和「房间列表」，想知道「今天 B201 第 5 时段
+    被谁约了」只能翻数据库。
+
+    `keyword` 同时匹配学号、姓名、预约码 —— 管理员手上拿到的可能是其中
+    任何一个（学生来问「我的码是 ABC123」时不用先问学号）。
+    """
+    where, params = _filter_clause(
+        day=day, room_id=room_id, status=status, keyword=keyword
+    )
+    base = (
+        'FROM booking b JOIN room r ON r.id = b.room_id '
+        'JOIN "user" u ON u.id = b.user_id '
+        f"{where}"
+    )
+
+    total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
+    sql = f"""
+        SELECT b.id, b.code, b.day, b.period, b.status, b.created_at,
+               b.checked_in_at, b.closed_at, b.close_reason,
+               b.room_id, r.name AS room_name, r.building,
+               u.student_no, u.name AS user_name
+        {base}
+         ORDER BY b.day DESC, b.period DESC, b.id DESC
+         LIMIT ? OFFSET ?
+    """
+    rows = conn.execute(sql, [*params, limit, offset]).fetchall()
+    return [dict(r) for r in rows], total
+
+
+# CSV 表头与字段顺序，导出和测试共用一份。
+EXPORT_HEADERS = (
+    "预约码",
+    "日期",
+    "时段",
+    "房间",
+    "楼栋",
+    "学号",
+    "姓名",
+    "状态",
+    "创建时间",
+    "签到时间",
+    "关闭时间",
+    "关闭原因",
+)
+
+_STATUS_TEXT = {
+    "confirmed": "已确认",
+    "cancelled": "已取消",
+    "released": "已释放",
+    "completed": "已完成",
+}
+_REASON_TEXT = {
+    "user_cancelled": "用户取消",
+    "no_checkin": "未签到自动释放",
+    "finished": "时段结束",
+}
+
+
+def export_rows(
+    conn: sqlite3.Connection,
+    *,
+    day: str | None = None,
+    room_id: int | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+) -> list[list[str]]:
+    """导出用的一次性全量查询（不分页），返回可直接写 CSV 的行。
+
+    与 `list_bookings` 拆开而不是复用 `limit=100000` 的版本，是因为导出
+    没有「翻页」概念：写 CSV 时把 `LIMIT` 设成一个大数字只是碰运气，
+    数据一旦超过那个数就静默截断，而管理员不会发现少了几行。
+
+    单元格**不做** `=+-@` 转义 —— 那属于 CSV 注入的另一种处理，见
+    `app/api/routes.py` 里导出端点处的说明。这里只负责取数据。
+    """
+    where, params = _filter_clause(
+        day=day, room_id=room_id, status=status, keyword=keyword
+    )
+    rows = conn.execute(
+        f"""
+        SELECT b.code, b.day, b.period, r.name AS room_name, r.building,
+               u.student_no, u.name AS user_name, b.status,
+               b.created_at, b.checked_in_at, b.closed_at, b.close_reason
+          FROM booking b
+          JOIN room r ON r.id = b.room_id
+          JOIN "user" u ON u.id = b.user_id
+          {where}
+         ORDER BY b.day, b.period, r.name, b.id
+        """,
+        params,
+    ).fetchall()
+
+    result = []
+    for row in rows:
+        result.append(
+            [
+                row["code"],
+                row["day"],
+                _PERIOD_LABEL_FMT.format(row["period"], row["period"] + 1),
+                row["room_name"],
+                row["building"],
+                row["student_no"],
+                row["user_name"],
+                _STATUS_TEXT.get(row["status"], row["status"]),
+                row["created_at"] or "",
+                row["checked_in_at"] or "",
+                row["closed_at"] or "",
+                _REASON_TEXT.get(row["close_reason"], row["close_reason"] or ""),
+            ]
         )
     return result

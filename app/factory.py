@@ -48,7 +48,13 @@ def create_app(config: dict | None = None) -> Flask:
 
     if app.config.get("AUTO_INIT_DB", True):
         Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
-        db_module.init_db(app.config["DATABASE"])
+        applied = db_module.init_db(app.config["DATABASE"])
+        # 迁移执行情况必须打到日志里。静默迁移最典型的翻车方式，是
+        # 「以为跑过了、其实连的是另一个库」，之后所有报错都指向
+        # `no such column`，而没人知道版本号停在哪。打一行日志，出问题时
+        # 至少能直接看到「这次启动到底补了什么」。
+        if applied:
+            app.logger.info("数据库结构已升级: %s", ", ".join(applied))
 
     _register_error_handlers(app)
     _register_security_headers(app)
@@ -119,6 +125,14 @@ def _register_error_handlers(app: Flask) -> None:
         "bad_request",
         "too_early",
         "too_late",
+        "bad_student_no",
+        "bad_name",
+        "bad_role",
+        "weak_password",
+        # 原密码打错属于「这次请求的输入不对」，不是「你没登录」。
+        # 给它 400 而不是 401 是有意为之：401 会让前端跳登录页，
+        # 用户明明登录着、只是打错一个字就被踢下线，体验很差。
+        "old_password_wrong",
     }
     _CONFLICT = {
         "bad_credentials",
@@ -130,23 +144,45 @@ def _register_error_handlers(app: Flask) -> None:
         "already_checked_in",
         "room_name_taken",
         "code_exhausted",
+        # 时段已开始、不能再取消。这不是参数错误，而是当前状态不允许。
+        "cancel_too_late",
+        "student_no_taken",
     }
+    _TOO_MANY = {"too_many_attempts"}
 
     def _booking_status(code: str) -> int:
         if code in _NOT_FOUND:
             return 404
         if code in _BAD_REQUEST:
             return 400
+        if code in _TOO_MANY:
+            return 429
         if code in _CONFLICT:
             return 409
         return 409
 
+    def _auth_status(code: str) -> int:
+        # 认证类错误也走同一批集合，**不要**在这里另起一套判断。
+        # 曾经这里只认 bad_credentials 和 too_many_attempts，其余一律 400，
+        # 于是 `student_no_taken` 明明在 _CONFLICT 里登记了争用语义，客户端
+        # 收到的却是 400 —— 两个处理器各说各话，文档和实现对不上。
+        if code == "bad_credentials":
+            return 401
+        if code in _TOO_MANY:
+            return 429
+        if code in _CONFLICT:
+            return 409
+        return 400
+
     @app.errorhandler(AuthError)
     def _auth_error(exc: AuthError):
-        # 认证失败一律 400/401，但错误码区分原因供前端展示。
-        # 注意不把「学号不存在」和「密码错误」区分开。
-        status = 401 if exc.code == "bad_credentials" else 400
-        return jsonify({"ok": False, "code": exc.code, "error": exc.message}), status
+        # 凭据不对是 401，登录失败太频繁是 429，学号已被占用是 409，
+        # 其余（学号格式、密码太短、原密码错）都是「这次输入不对」= 400。
+        # 不把「学号不存在」和「密码错误」区分开，两者都是 bad_credentials。
+        return (
+            jsonify({"ok": False, "code": exc.code, "error": exc.message}),
+            _auth_status(exc.code),
+        )
 
     @app.errorhandler(BookingError)
     def _booking_error(exc: BookingError):

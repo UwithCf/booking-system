@@ -79,15 +79,28 @@ def transaction(conn: sqlite3.Connection):
         conn.commit()
 
 
-def init_db(db_path: str | Path) -> None:
-    """建表（幂等）。已存在的表不会被改动。"""
+def init_db(db_path: str | Path) -> list[str]:
+    """建表 + 补齐版本差异，返回本次执行的迁移说明。
+
+    顺序很重要：先跑 `schema.sql`（全新库一步到位），再跑增量迁移
+    （老库补上后来新增的列和表）。全新库执行完建表语句时版本号还是 0，
+    迁移会从头走一遍，靠每个迁移自身的幂等检查跳过已经存在的结构。
+
+    这个函数以前只执行 `schema.sql`，而 `CREATE TABLE IF NOT EXISTS`
+    对已存在的表完全不起作用 —— 给表加一列之后，老库永远不会有那一列，
+    只有全新部署的人测不出来。见 `app/migrations.py` 的模块 docstring。
+    """
+    from . import migrations
+
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        applied = migrations.apply(conn)
         conn.commit()
     finally:
         conn.close()
+    return applied
 
 
 def init_app(app) -> None:

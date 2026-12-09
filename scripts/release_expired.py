@@ -23,6 +23,11 @@ PythonAnywhere 免费版支持「每天一次」的定时任务（Tasks 页面�
 而实际上人早就走了。
 
 它只处理状态为 `confirmed` 的预约；已取消的、已经收过尾的都不动。
+
+顺带清理过期的登录失败记录（`login_attempt`）。这件事必须挂在这个已有
+的定时任务里：`purge_old_attempts()` 不调用也不影响**正确性**（查询带了
+时间下界），但表只增不减，会一直长下去。给它单独建一个定时任务没有意义，
+反正这里每次都会连同一个库。
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from app.db import connect
+from app.services.auth import purge_old_attempts
 from app.services.booking import complete_finished, release_expired
 
 
@@ -45,7 +51,11 @@ def main() -> int:
     try:
         released = release_expired(conn)
         completed = complete_finished(conn)
-        print(f"已释放 {released} 个超时预约，已结束 {completed} 个到期预约")
+        purged = purge_old_attempts(conn)
+        print(
+            f"已释放 {released} 个超时预约，已结束 {completed} 个到期预约，"
+            f"已清理 {purged} 条过期登录失败记录"
+        )
     finally:
         conn.close()
     return 0
