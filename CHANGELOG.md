@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+### 部署文档纠错
+
+- **PythonAnywhere 免费版条款在 2025-12 改了**，`docs/DEPLOY.md` 里「每天一次
+  定时任务」「3 个月无登录停用」两处已过期。官方博客
+  <https://blog.pythonanywhere.com/221/> 原文：2026-01-15（EU 2026-01-08）之后
+  注册的免费号**不再有定时任务和 MySQL**，这两项划入 $10/月的 Developer 档；
+  闲置 Web App 的停用期也从 3 个月缩短到 **1 个月**。文档与
+  `scripts/release_expired.py` 的说明已按新条款重写，并保留「老号仍可用每天
+  一次」的路径。
+- 免费号没有定时任务时，超时释放改成靠后台「立刻释放超时预约」按钮
+  （`POST /api/admin/release-expired`），它调的是同一组函数。**判据是「时段
+  开始时间 + 宽限期」这件事在这里变得更要紧**：正因为不是按创建时间判断，
+  低频运行才不会误伤未来的预约；按创建时间的老实现是经不起低频调用的。
+- 顺带核实了出站白名单：`gitee.com`、`pypi.org` 都在
+  <https://www.pythonanywhere.com/whitelist/> 内，所以「git clone + pip
+  install」在免费号上能走通，文档原来说的「本项目不调外部 API，无影响」是对的，
+  但理由写得太含糊，现已写明。
+
+### 修复
+
+- `tests/test_api.py::test_release_and_complete_are_disjoint` 有**时间依赖**：
+  第二条断言把观测时刻写死成 `12:00`，而第一条造的「已签到、未结束」预约落在
+  `now.hour` 那一档。凌晨跑测试（比如 00:20）时，12:00 早就过了那一档的结束
+  时间，`complete_finished` 就把这条已签到的预约也收尾了，断言 `0` 变成 `1`。
+  改成 `now.replace(minute=0, second=0, microsecond=0)`，即「当前整点刚开始」，
+  与第一条预约的时段对齐。白天跑一直绿，是这条缺陷一直没被发现的原因。
+
 ### 验证
 
 - 补上 `app/wsgi.py` 的测试（`tests/test_wsgi.py`，6 个用例），应用层覆盖率

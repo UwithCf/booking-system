@@ -800,7 +800,10 @@ def test_release_and_complete_are_disjoint(app, conn, room):
             "UPDATE booking SET day = ?, period = 8 WHERE id = ?",
             ((date.today() - timedelta(days=1)).isoformat(), missed["id"]),
         )
-    stale = datetime.combine(date.today(), time(12, 0))
+    # 取「当前整点时段刚开始」作为观测时刻，而不是写死 12:00：上面那条已签到的
+    # 预约落在 now.hour 那一档，如果写死中午，凌晨跑测试时它早就结束了，
+    # 收尾会把它算进去，于是断言 0 变成 1 —— 这是测试自身的时间依赖，不是缺陷。
+    stale = now.replace(minute=0, second=0, microsecond=0)
     assert booking_svc.complete_finished(conn, now=stale) == 0
     assert booking_svc.release_expired(conn, now=stale) == 1
 
