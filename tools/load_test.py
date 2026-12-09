@@ -107,7 +107,7 @@ def main() -> int:
     statuses = [s for s, _ in results]
     latencies = [t for _, t in results]
 
-    print(f"\n结果分布:")
+    print("\n结果分布:")
     for status in sorted(set(statuses)):
         print(f"  HTTP {status}: {statuses.count(status)} 个")
     print(f"\n延迟: 中位 {statistics.median(latencies)*1000:.0f}ms, "

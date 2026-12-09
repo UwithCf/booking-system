@@ -20,7 +20,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from app import create_app  # noqa: E402  (必须在 sys.path 调整之后)
+from app import create_app
 
 application = create_app()
 

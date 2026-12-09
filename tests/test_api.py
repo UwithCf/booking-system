@@ -136,11 +136,13 @@ def test_book_and_cancel(user, room):
     assert data["period_label"] == "10:00-11:00"
 
     listed = c.get("/api/bookings").get_json()["data"]
-    assert len(listed) == 1
+    assert listed["total"] == 1
+    assert len(listed["items"]) == 1
+    assert listed["items"][0]["code"] == data["code"]
 
     cancelled = c.delete(f"/api/bookings/{data['id']}")
     assert cancelled.status_code == 200
-    assert c.get("/api/bookings").get_json()["data"] == []
+    assert c.get("/api/bookings").get_json()["data"]["items"] == []
 
 
 def test_cannot_book_past_day(user, room):
@@ -322,3 +324,133 @@ def test_admin_stats_shape(app, conn):
     assert set(data) == {"active_bookings", "total_bookings", "users", "rooms"}
     assert data["users"] == 1
     assert data["active_bookings"] == 0
+
+
+def test_room_deactivate_blocks_new_booking(app, conn, room):
+    """停用房间后不能再预约，但已有预约不被偷偷取消。"""
+    c = _make_admin(app, conn)
+    day = _future()
+
+    first = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 10})
+    assert first.status_code == 201, first.get_json()
+
+    off = c.post(f"/api/admin/rooms/{room}/active", json={"active": False})
+    assert off.status_code == 200
+    body = off.get_json()["data"]
+    assert body["active"] is False
+    # 已有预约必须计入 affected，管理员据此去通知用户
+    assert body["affected"] == 1
+
+    blocked = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
+    assert blocked.status_code == 404
+    assert blocked.get_json()["code"] == "room_not_found"
+
+    # 老预约还在，用户仍能取消它
+    old = c.get("/api/bookings").get_json()["data"]["items"]
+    assert len(old) == 1
+
+    on = c.post(f"/api/admin/rooms/{room}/active", json={"active": True})
+    assert on.status_code == 200
+    assert on.get_json()["data"]["active"] is True
+
+    again = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
+    assert again.status_code == 201, "恢复房间后应该可以继续预约"
+
+
+def test_room_active_requires_bool_and_existing_room(app, conn, room):
+    """`active` 必须是真正的布尔值；不存在的房间要 404 而不是静默成功。"""
+    c = _make_admin(app, conn)
+
+    bad = c.post(f"/api/admin/rooms/{room}/active", json={"active": "false"})
+    assert bad.status_code == 400
+    assert bad.get_json()["code"] == "bad_request"
+
+    missing = c.post("/api/admin/rooms/99999/active", json={"active": False})
+    assert missing.status_code == 404
+    assert missing.get_json()["code"] == "room_not_found"
+
+
+def test_room_active_requires_admin(client, room):
+    register_user(client, "2021888")
+    resp = client.post(f"/api/admin/rooms/{room}/active", json={"active": False})
+    assert resp.status_code == 403
+
+
+def test_bookings_pagination(app, conn, room):
+    """分页必须返回稳定的一页，且 total 是过滤后的总数。"""
+    c = _make_admin(app, conn)
+    day = _future()
+
+    # 同一用户同一个 (day, period) 只能有一个生效预约，所以只能用不同时段；
+    # 房间默认 08:00-22:00，共 14 个时段，足够造 6 条。
+    for period in range(8, 14):
+        resp = c.post("/api/bookings", json={"room_id": room, "day": day, "period": period})
+        assert resp.status_code == 201, resp.get_json()
+
+    page1 = c.get("/api/bookings?page=1&per_page=4").get_json()["data"]
+    assert page1["total"] == 6
+    assert page1["pages"] == 2
+    assert page1["per_page"] == 4
+    assert len(page1["items"]) == 4
+
+    page2 = c.get("/api/bookings?page=2&per_page=4").get_json()["data"]
+    assert len(page2["items"]) == 2
+
+    # 两页不能有重复项，否则前端翻页会看到同一张卡两次
+    ids1 = {b["id"] for b in page1["items"]}
+    ids2 = {b["id"] for b in page2["items"]}
+    assert ids1.isdisjoint(ids2)
+
+    beyond = c.get("/api/bookings?page=99&per_page=4").get_json()["data"]
+    assert beyond["items"] == []
+    assert beyond["total"] == 6
+
+
+def test_bookings_pagination_validates_params(app, conn, room):
+    """page/per_page 必须校验，`per_page=0` 或负数会导致 SQL LIMIT 报错。"""
+    c = _make_admin(app, conn)
+
+    assert c.get("/api/bookings?per_page=0").status_code == 400
+    assert c.get("/api/bookings?per_page=101").status_code == 400
+    assert c.get("/api/bookings?page=0").status_code == 400
+    assert c.get("/api/bookings?page=abc").status_code == 400
+    # 越界的 per_page 会被挡住，但合法的 100 要放过
+    assert c.get("/api/bookings?per_page=100").status_code == 200
+
+
+def test_availability_marks_mine(app, conn, room):
+    """`mine` 标记必须来自服务端。
+
+    前端预约列表是分页的，如果「已约」靠前端从列表反推，
+    第 2 页上的预约在网格里会被错标成「可约」。
+    """
+    c = _make_admin(app, conn)
+    day = _future()
+    assert c.post("/api/bookings", json={"room_id": room, "day": day, "period": 9}).status_code == 201
+
+    rooms = c.get(f"/api/availability?day={day}").get_json()["data"]["rooms"]
+    target = next(r for r in rooms if r["room_id"] == room)
+    by_period = {s["period"]: s for s in target["slots"]}
+
+    assert by_period[9]["mine"] is True
+    assert by_period[10]["mine"] is False
+
+    # 未登录用户也能看网格，只是没有 mine 标记
+    anon = app.test_client()
+    anon_rooms = anon.get(f"/api/availability?day={day}").get_json()["data"]["rooms"]
+    anon_target = next(r for r in anon_rooms if r["room_id"] == room)
+    assert all(s["mine"] is False for s in anon_target["slots"])
+
+
+def test_admin_room_list_includes_inactive(app, conn, room):
+    """管理端列表必须包含已停用房间，否则停用后再也找不到它、无法恢复。"""
+    c = _make_admin(app, conn)
+    c.post(f"/api/admin/rooms/{room}/active", json={"active": False})
+
+    rooms = c.get("/api/admin/rooms").get_json()["data"]
+    target = next(r for r in rooms if r["id"] == room)
+    assert target["active"] == 0
+
+    # 对外的房间列表则必须把它排除掉
+    public = c.get("/api/rooms").get_json()["data"]
+    assert all(r["id"] != room for r in public)

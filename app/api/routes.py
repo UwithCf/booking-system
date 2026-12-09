@@ -132,10 +132,15 @@ def rooms():
 @bp.get("/availability")
 def availability():
     day = request.args.get("day") or date.today().isoformat()
+    # 这个接口是公开的（未登录也能看有哪些位置），所以不套 login_required，
+    # 但登录了就要带上 user_id 让服务端标出「已约」格子。
+    user = current_user()
     return _ok(
         {
             "day": day,
-            "rooms": booking_svc.availability(get_db(), day),
+            "rooms": booking_svc.availability(
+                get_db(), day, user_id=user.id if user else None
+            ),
         }
     )
 
@@ -191,7 +196,25 @@ def create_booking():
 @login_required
 def list_bookings():
     include_closed = request.args.get("all") in {"1", "true", "yes"}
-    return _ok(booking_svc.list_user_bookings(get_db(), current_user().id, include_closed=include_closed))
+    # 分页：page 从 1 开始，per_page 上限 100 防止有人要一万条
+    page = _as_int(request.args.get("page", 1), "页码", minimum=1, maximum=10**6)
+    per_page = _as_int(request.args.get("per_page", 20), "每页数量", minimum=1, maximum=100)
+    items, total = booking_svc.list_user_bookings(
+        get_db(),
+        current_user().id,
+        include_closed=include_closed,
+        limit=per_page,
+        offset=(page - 1) * per_page,
+    )
+    return _ok(
+        {
+            "items": items,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "pages": max(1, (total + per_page - 1) // per_page),
+        }
+    )
 
 
 @bp.delete("/bookings/<int:booking_id>")
@@ -211,6 +234,21 @@ def check_in(booking_id: int):
 # --------------------------------------------------------------------------
 # 管理
 # --------------------------------------------------------------------------
+
+@bp.get("/admin/rooms")
+@admin_required
+def admin_list_rooms():
+    """管理端房间列表，**包含已停用的**。
+
+    对外的 `/api/rooms` 只返回 `active = 1`，管理员看不到自己停用过的房间，
+    就没法把它恢复回来 —— 所以这个接口单独查全部。
+    """
+    rows = get_db().execute(
+        "SELECT id, name, building, capacity, kind, open_period, close_period, "
+        "note, active FROM room ORDER BY active DESC, kind, name"
+    ).fetchall()
+    return _ok([dict(r) for r in rows])
+
 
 @bp.post("/admin/rooms")
 @admin_required
@@ -266,6 +304,46 @@ def close_slots():
             (room_id, day),
         )
     return _ok()
+
+
+@bp.post("/admin/rooms/<int:room_id>/active")
+@admin_required
+def set_room_active(room_id: int):
+    """停用 / 恢复房间。
+
+    **停用不删除已有预约** —— 那些是已经做出的承诺，偷偷取消会让用户
+    到了门口发现位置没了。停用只阻止**新**预约：`ensure_slots()` 里有
+    `WHERE active = 1`，房间一停用，`book()` 立刻以 `room_not_found` 拒绝。
+
+    真要让已有预约失效，是另一件事，用 `/admin/slots/close` 按天关闭，
+    或者调用方先自行通知用户。这里返回 `affected` 让管理员知道还有多少
+    人的预约受影响，好去通知。
+    """
+    body = _json_body()
+    active = body.get("active")
+    if not isinstance(active, bool):
+        raise booking_svc.BookingError("bad_request", "active 必须是 true 或 false")
+
+    db = get_db()
+    with db:
+        cur = db.execute(
+            "UPDATE room SET active = ? WHERE id = ?", (1 if active else 0, room_id)
+        )
+        if cur.rowcount == 0:
+            raise booking_svc.BookingError("room_not_found", "房间不存在")
+
+        affected = 0
+        if not active:
+            # 统计还会受到影响的有效预约（今天及以后）
+            affected = db.execute(
+                """
+                SELECT COUNT(*) FROM booking b
+                 WHERE b.room_id = ? AND b.status = 'confirmed'
+                   AND b.day >= date('now')
+                """,
+                (room_id,),
+            ).fetchone()[0]
+    return _ok({"active": active, "affected": affected})
 
 
 @bp.post("/admin/release-expired")

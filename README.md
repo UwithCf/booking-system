@@ -2,7 +2,13 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-UwithCf%2Fbooking--system-181717?logo=github)](https://github.com/UwithCf/booking-system)
 [![Gitee](https://img.shields.io/badge/Gitee-shi--yuanxiang%2Fbooking--system-C71D23?logo=gitee)](https://gitee.com/shi-yuanxiang/booking-system)
-[![Tests](https://img.shields.io/badge/tests-34%20passed-brightgreen)](tests/)
+[![CI](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml/badge.svg)](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)](.github/workflows/ci.yml)
+
+> CI 徽章是**真实**的：它直接读 GitHub Actions 的运行结果，不是手写图片。
+> 测试或 lint 挂了徽章自己变红。所以这里不放「tests 40 passed」这类
+> 写死数字的徽章 —— 测试数每加一个就得手动改，很快就变成谎报。
+> 当前真实数量看 CI 页面，或本地跑 `python -m pytest`。
 
 一个**真的能用**的校园预约系统。Flask + SQLite，零外部依赖，可在
 PythonAnywhere 免费额度内运行。
@@ -38,8 +44,8 @@ UPDATE slot SET booked_count = booked_count + 1
 - 取消：立即归还名额
 - 签到：时段开始前后 15 分钟内
 - 超时释放：未签到的预约自动释放（需定时任务，见部署文档）
-- 我的预约：含历史记录
-- 管理：新建房间、关闭时段、查看统计
+- 我的预约：分页浏览，含历史记录
+- 管理：新建房间、停用/恢复房间、关闭时段、查看统计
 
 ## 快速开始
 
@@ -54,10 +60,15 @@ python run.py                    # http://127.0.0.1:5000
 ## 跑测试
 
 ```bash
-python -m pytest tests/ -v        # 25 个测试
+python -m pytest                  # 全部测试（不要写死数量，用真实输出为准）
+python -m ruff check app tests scripts tools run.py   # 静态检查，CI 也跑这个
 python tools/mutation_check.py    # 变异测试：验证并发测试真的能抓到缺陷
 python tools/load_test.py         # 真实 HTTP 压测（需先启动服务器）
 ```
+
+CI（`.github/workflows/ci.yml`）在 Python 3.10 与 3.12 上各跑一遍完整测试，
+并把并发测试连续跑 3 轮 —— 竞态 bug 是概率性的，只跑一次很可能碰巧通过，
+CI 看起来是绿的其实什么都没测到。
 
 ## 部署
 
@@ -121,6 +132,15 @@ ASGI 需要额外的 `a2wsgi` 适配层。选 Flask 是为了第一次部署就�
 
 **前端一律用 `textContent`，不用 `innerHTML`。** 房名、姓名是用户可控的，
 拼进 `innerHTML` 就是 XSS 入口。这条写进了 `app.js` 的文件头注释。
+
+**「已约」标记由服务端算，不让前端从预约列表反推。** 预约列表分了页，
+前端手里只有当前这一页；第 2 页上的预约在网格里会被错标成「可约」，
+用户点下去就是重复预约失败。所以 `/api/availability` 带 `user_id` 查询，
+每个格子直接返回 `mine` 布尔值。
+
+**停用房间不取消已有预约。** 已发出的预约是承诺，偷偷取消会让人到了门口
+发现位置没了。停用只挡新预约（`ensure_slots` 里的 `WHERE active = 1`），
+接口返回 `affected` 告诉管理员还有多少人的预约受影响，让他们自己去通知。
 
 ## 已知限制
 

@@ -23,10 +23,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import os  # noqa: E402
+import os
 
-from app.db import connect  # noqa: E402
-from app.services.booking import release_expired  # noqa: E402
+from app.db import connect
+from app.services.booking import release_expired
 
 
 def main() -> int:

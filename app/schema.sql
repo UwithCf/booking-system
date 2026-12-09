@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS booking (
 
 CREATE INDEX IF NOT EXISTS idx_booking_user ON booking (user_id, day);
 CREATE INDEX IF NOT EXISTS idx_booking_slot ON booking (slot_id);
+-- 管理员停用房间时按 (房间, 状态, 日期) 统计受影响的预约，
+-- 没有这个索引会全表扫描。
+CREATE INDEX IF NOT EXISTS idx_booking_room_status_day
+    ON booking (room_id, status, day);
 -- 同一个人在同一时段只能有一个生效预约，防止同时占两个房间。
 -- 用部分索引而不是普通唯一索引，因为取消掉的历史记录必须保留。
 CREATE UNIQUE INDEX IF NOT EXISTS uq_booking_user_slot_active

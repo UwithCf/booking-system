@@ -13,8 +13,8 @@ from pathlib import Path
 from flask import Flask, jsonify
 
 from . import db as db_module
-from .api.routes import bp as api_bp
 from .api.pages import bp as pages_bp
+from .api.routes import bp as api_bp
 
 
 def create_app(config: dict | None = None) -> Flask:

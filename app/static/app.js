@@ -11,7 +11,12 @@ const state = {
   day: null,
   rooms: [],
   bookings: [],
+  totalBookings: 0,
+  pages: 1,
+  page: 1,
 };
+
+const PAGE_SIZE = 20;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -80,13 +85,6 @@ function renderGrid() {
     return;
   }
 
-  // 已约的时段，用于标记「我的」
-  const mine = new Set(
-    state.bookings
-      .filter((b) => b.status === 'confirmed' && b.day === state.day)
-      .map((b) => `${b.room_name}|${b.period}`)
-  );
-
   for (const room of state.rooms) {
     const row = el('div', 'room-row');
     const head = el('div', 'room-head');
@@ -113,7 +111,8 @@ function renderGrid() {
         stateText = `剩 ${slot.capacity - slot.booked}`;
         btn.addEventListener('click', () => book(room.room_id, slot.period));
       }
-      if (mine.has(`${room.name}|${slot.period}`)) {
+      // 「已约」标记来自服务端，不能用分页后的预约列表反推
+      if (slot.mine) {
         cls += ' mine';
         stateText += ' · 已约';
       }
@@ -127,7 +126,7 @@ function renderGrid() {
   }
 }
 
-function renderBookings() {
+function renderBookings(payload) {
   const box = $('#my-bookings');
   box.replaceChildren();
 
@@ -164,6 +163,28 @@ function renderBookings() {
     }
     box.append(item);
   }
+
+  // 分页控件：只有一页时完全不渲染，避免占地方
+  if (payload && payload.pages > 1) {
+    const nav = el('div', 'pager');
+    const prev = el('button', 'ghost', '上一页');
+    prev.disabled = payload.page <= 1;
+    prev.addEventListener('click', () => gotoPage(payload.page - 1));
+
+    const next = el('button', 'ghost', '下一页');
+    next.disabled = payload.page >= payload.pages;
+    next.addEventListener('click', () => gotoPage(payload.page + 1));
+
+    nav.append(prev);
+    nav.append(el('span', 'pageinfo', `${payload.page} / ${payload.pages}（共 ${payload.total} 条）`));
+    nav.append(next);
+    box.append(nav);
+  }
+}
+
+function gotoPage(page) {
+  state.page = page;
+  refresh().catch((err) => toast(err.message, 'error'));
 }
 
 // ---------------------------------------------------------------- 动作
@@ -223,14 +244,22 @@ async function loadDays() {
 
 async function refresh() {
   const all = $('#show-all').checked;
+  const qs = new URLSearchParams({
+    page: String(state.page),
+    per_page: String(PAGE_SIZE),
+  });
+  if (all) qs.set('all', '1');
+
   const [avail, bookings] = await Promise.all([
     api('GET', `/api/availability?day=${encodeURIComponent(state.day)}`),
-    api('GET', `/api/bookings${all ? '?all=1' : ''}`),
+    api('GET', `/api/bookings?${qs}`),
   ]);
   state.rooms = avail.rooms;
-  state.bookings = bookings;
+  state.bookings = bookings.items;
+  state.totalBookings = bookings.total;
+  state.pages = bookings.pages;
   renderGrid();
-  renderBookings();
+  renderBookings(bookings);
 }
 
 // ---------------------------------------------------------------- 管理
@@ -255,11 +284,67 @@ async function refreshAdmin() {
     }
   } catch (err) {
     toast(err.message, 'error');
+    return;
   }
+  await renderAdminRooms();
 }
 
 function renderAdminVisibility() {
   $('#admin-card').classList.toggle('hidden', !state.user?.is_admin);
+}
+
+async function renderAdminRooms() {
+  const box = $('#admin-rooms');
+  const rooms = await api('GET', '/api/admin/rooms');
+  box.replaceChildren();
+
+  if (!rooms.length) {
+    box.append(el('div', 'empty', '还没有房间。'));
+    return;
+  }
+
+  for (const room of rooms) {
+    const row = el('div', 'admin-room');
+    if (!room.active) row.classList.add('inactive');
+
+    const meta = el('div', 'meta');
+    meta.append(el('span', 'name', room.name));
+    meta.append(el('span', 'sub',
+      `${room.building || '未标注'} · ${room.capacity} 座 · `
+      + `${String(room.open_period).padStart(2, '0')}:00-${String(room.close_period).padStart(2, '0')}:00`
+      + (room.active ? '' : ' · 已停用')));
+    row.append(meta);
+
+    const btn = el('button', room.active ? 'ghost' : 'primary',
+      room.active ? '停用' : '恢复');
+    btn.addEventListener('click', () => toggleRoom(room));
+    row.append(btn);
+    box.append(row);
+  }
+}
+
+async function toggleRoom(room) {
+  const turningOff = room.active;
+  if (turningOff && !confirm(`停用「${room.name}」？\n已有预约不会被取消，但用户不能再预约。`)) {
+    return;
+  }
+  try {
+    const res = await api('POST', `/api/admin/rooms/${room.id}/active`, {
+      active: !room.active,
+    });
+    if (turningOff) {
+      // affected 是管理员去通知用户的依据，必须说清楚
+      toast(res.affected > 0
+        ? `已停用，还有 ${res.affected} 条有效预约受影响`
+        : '已停用', 'ok');
+    } else {
+      toast('已恢复', 'ok');
+    }
+    await renderAdminRooms();
+    await refresh();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 function bindAdmin() {
@@ -359,12 +444,14 @@ async function init() {
 
   $('#day-select').addEventListener('change', (e) => {
     state.day = e.target.value;
+    state.page = 1; // 换日期回到第一页
     refresh().catch((err) => toast(err.message, 'error'));
   });
   $('#refresh-btn').addEventListener('click', () => {
     refresh().catch((err) => toast(err.message, 'error'));
   });
   $('#show-all').addEventListener('change', () => {
+    state.page = 1; // 过滤条件变了，旧页码可能已越界
     refresh().catch((err) => toast(err.message, 'error'));
   });
 

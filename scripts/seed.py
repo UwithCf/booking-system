@@ -17,8 +17,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from app.db import connect, init_db  # noqa: E402
-from app.services.auth import AuthError, register  # noqa: E402
+from app.db import connect, init_db
+from app.services.auth import AuthError, register
 
 DEFAULT_DB = _ROOT / "instance" / "booking.sqlite3"
 
@@ -66,7 +66,11 @@ def main() -> int:
                 try:
                     register(conn, "admin", "系统管理员", "admin12345", role="admin")
                     print("管理员已创建: 学号 admin / 密码 admin12345")
-                    print("  ⚠ 上线后请立即修改这个密码")
+                    # 不要在这里用 ⚠ 之类的符号：中文 Windows 控制台默认是
+                    # GBK 编码，打印非 GBK 字符会抛 UnicodeEncodeError，
+                    # 让脚本在「已经建好管理员」之后以失败退出，
+                    # 使用者会误以为整个初始化失败了。
+                    print("  [注意] 上线后请立即修改这个密码")
                 except AuthError as exc:
                     print(f"创建管理员失败: {exc.message}")
     finally:

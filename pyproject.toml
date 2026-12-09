@@ -1,0 +1,46 @@
+[tool.ruff]
+# 显式声明目标版本：不写的话 ruff 会按最新的 Python 规则集检查，
+# 而我们要跑在 Python 3.10（服务器常见版本）上，用了 3.11+ 才有的
+# 语法在本地和 CI 都可能误报或漏报。
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+# 只开「能抓到真 bug」和「代码风格一致性」两类，不开全量。
+# 开全量的后果是大量 B9xx/T2xx 之类的琐碎规则，让人很快开始加 noqa，
+# 最后 noqa 铺满代码库，等于没检查。
+select = [
+    "E4",    # import 相关
+    "E7",    # 语句级错误（如 ... 等真 bug）
+    "E9",    # 运行时错误（语法、缩进）
+    "F",     # pyflakes：未定义名、未使用导入
+    "I",     # isort：导入顺序
+    "UP",    # pyupgrade：过时语法
+    "B",     # bugbear：可疑写法
+    "RUF",   # ruff 自带规则
+]
+ignore = [
+    # 行长度交给阅读习惯处理，检查阶段不卡。中文注释按字符算长度，
+    # 卡 100 列会逼着把说明性注释拆碎，反而更难读。
+    "E501",
+    # RUF001/002/003 会把中文全角标点（，。：（））报成「有歧义字符」，
+    # 建议改成半角。这不是 bug —— 中文正文就该用全角标点。
+    # 开着它们会产出几百条噪音，真问题反而被淹掉。
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 这些脚本必须先改 sys.path 再 import 项目模块，E402 无法避免。
+"app/wsgi.py" = ["E402"]
+"scripts/*.py" = ["E402"]
+"tests/conftest.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 让 `pytest` 直接能 import app 包，不依赖当前工作目录
+pythonpath = ["."]
+# 不加默认的 -q：CI 日志里需要看清「多少个通过」的汇总行，
+# 而 -q 会把它压掉，失败时也不好定位。
+addopts = "--tb=short"

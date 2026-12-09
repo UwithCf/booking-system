@@ -16,8 +16,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from app import create_app  # noqa: E402
-from app.db import connect  # noqa: E402
+from app import create_app
+from app.db import connect
 
 
 @pytest.fixture()

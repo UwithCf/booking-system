@@ -303,26 +303,62 @@ def check_in(
 
 
 def list_user_bookings(
-    conn: sqlite3.Connection, user_id: int, *, include_closed: bool = False
-) -> list[dict]:
-    sql = """
+    conn: sqlite3.Connection,
+    user_id: int,
+    *,
+    include_closed: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """分页列出用户的预约，返回 `(当页记录, 总数)`。
+
+    必须分页：一个用户约满一年会有几百条记录，不分页的话接口随使用时间
+    变慢，前端一次渲染几百个 DOM 节点也会卡。`total` 单独查一次，前端
+    才能算出总页数。
+    """
+    where = "WHERE b.user_id = ?"
+    params: list[object] = [user_id]
+    if not include_closed:
+        where += " AND b.status = 'confirmed'"
+
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM booking b {where}", params
+    ).fetchone()[0]
+
+    sql = f"""
         SELECT b.id, b.code, b.day, b.period, b.status, b.created_at,
                b.checked_in_at, r.name AS room_name, r.building
           FROM booking b JOIN room r ON r.id = b.room_id
-         WHERE b.user_id = ?
+          {where}
+         ORDER BY b.day DESC, b.period DESC
+         LIMIT ? OFFSET ?
     """
-    params: list[object] = [user_id]
-    if not include_closed:
-        sql += " AND b.status = 'confirmed'"
-    sql += " ORDER BY b.day DESC, b.period DESC"
-    return [dict(r) for r in conn.execute(sql, params)]
+    rows = conn.execute(sql, [*params, limit, offset]).fetchall()
+    return [dict(r) for r in rows], total
 
 
 def availability(
-    conn: sqlite3.Connection, day: str
+    conn: sqlite3.Connection, day: str, user_id: int | None = None
 ) -> list[dict]:
-    """某天所有房间的时段占用情况，供前端排布网格。"""
+    """某天所有房间的时段占用情况，供前端排布网格。
+
+    `user_id` 非空时每个格子会带上 `mine`：当前用户是否已约了该时段。
+    这个标记必须由服务端算，不能让前端从预约列表推 —— 预约列表是分页的，
+    第 2 页的预约在前端看不到，会把「已约」错标成「可约」。
+    """
     validate_day(day)
+
+    mine: set[tuple[int, int]] = set()
+    if user_id is not None:
+        mine = {
+            (row["room_id"], row["period"])
+            for row in conn.execute(
+                "SELECT room_id, period FROM booking "
+                "WHERE user_id = ? AND day = ? AND status = 'confirmed'",
+                (user_id, day),
+            )
+        }
+
     rooms = conn.execute(
         "SELECT id, name, building, capacity, kind, open_period, close_period "
         "FROM room WHERE active = 1 ORDER BY kind, name"
@@ -345,6 +381,7 @@ def availability(
                     "capacity": room["capacity"],
                     "closed": bool(closed),
                     "full": booked >= room["capacity"],
+                    "mine": (room["id"], period) in mine,
                 }
             )
         result.append(
