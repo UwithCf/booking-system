@@ -176,6 +176,9 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
       数据库有问题，别当成平台抽风
 - [ ] 定时任务里**同时**调了 `release_expired` 与 `purge_old_attempts`
       （或直接用 `scripts/release_expired.py`，两者都在里面）
+- [ ] 响应头里有 `Content-Security-Policy`（用浏览器 F12 的 Network 面板看一眼
+      任意响应即可）。这条头只允许同源资源，所以**如果你在模板里加过内联脚本
+      或 CDN 链接，页面会直接白屏**——那是 CSP 在起作用，不是服务器坏了
 
 ### 关于登录节流为什么按学号、不按 IP
 

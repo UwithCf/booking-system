@@ -40,6 +40,32 @@ def test_security_headers_present(app):
     assert resp.headers["Referrer-Policy"] == "same-origin"
 
 
+def test_csp_header_blocks_inline_and_external(app):
+    """CSP 必须是「只允许同源」的全量策略，不能只挂个空壳。
+
+    这条头的价值和风险都在「会不会误伤」上：页面里一旦有内联脚本，
+    加了 `script-src 'self'` 就会白屏。测试同时盯两件事——策略存在，
+    且没有退化成 `unsafe-inline`（那等于写了条头但什么都没禁）。
+    """
+    resp = app.test_client().get("/api/rooms")
+    policy = resp.headers["Content-Security-Policy"]
+    assert "default-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy
+    assert "unsafe-inline" not in policy
+    assert "unsafe-eval" not in policy
+
+
+def test_index_page_works_under_csp(client):
+    """首页引用的静态资源必须同源，否则加了 CSP 之后整站白屏。
+
+    这条测试是 CSP 的配套保险：只要模板里出现一个 `https://cdn...` 的
+    script 或 link，CSP 会把它拦掉，而这条测试会先失败。
+    """
+    html = client.get("/").get_data(as_text=True)
+    assert 'src="http' not in html
+    assert 'href="http' not in html
+
+
 def test_cors_only_echoes_exact_origin():
     """CORS 只回显配置里精确列出的来源。
 

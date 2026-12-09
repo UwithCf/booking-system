@@ -82,6 +82,18 @@ def _register_security_headers(app: Flask) -> None:
         resp.headers.setdefault("X-Frame-Options", "DENY")
         # 跳转到外部站点时不带 Referer，避免把内部地址泄露出去
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        # 内容安全策略：只允许同源脚本、样式和图片。
+        # 这个项目的前端是纯静态文件，页面里没有一行内联 <script>、
+        # 内联 style 属性，CSS 也不引用外部 url()，所以 canary 级别的
+        # 限制不会破坏任何现有渲染 —— 这条头能加得起，正是因为前端
+        # 当初就没走「拼 HTML 字符串 + 内联样式」那条路。
+        # 一旦哪天有人往模板里塞内联脚本，页面会**立刻**白屏而不是
+        # 悄悄执行，问题在开发阶段就暴露，而不是等到被人挂马。
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; "
+            "style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+        )
 
         origin = app.config.get("CORS_ORIGIN") or ""
         if origin:
