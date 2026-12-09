@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, render_template
+from flask import Blueprint, jsonify, render_template
 
 bp = Blueprint("pages", __name__)
 
@@ -16,9 +16,26 @@ def index():
 def health():
     """供部署平台探活。
 
-    PythonAnywhere 不强制要求，但 Render / Koyeb 之类会用它判断服务是否
-    就绪。返回 JSON 而不是 204，方便人工排查。
-    """
-    from flask import jsonify
+    真查一次数据库，而不是无脑返回 `ok` —— 探活的意义就是发现「进程活着
+    但用不了」的状态。数据库文件权限错了、磁盘满了、schema 没初始化，
+    这些都是最常见的上线事故，而它们发生时进程本身完全正常。只回 200 的
+    探活会让你以为一切正常，直到用户报错。
 
-    return jsonify({"ok": True, "service": "booking", "version": "1.0.0"})
+    数据库不可用时返回 503，部署平台据此重启或告警。
+    """
+    from ..db import get_db
+
+    try:
+        get_db().execute("SELECT 1 FROM room LIMIT 1").fetchone()
+        room_ok = True
+    except Exception:
+        # 探活要吞掉一切异常，只报「能不能用」。这里抛出去就没有探活可言了。
+        room_ok = False
+
+    payload = {
+        "ok": room_ok,
+        "service": "booking",
+        "version": "1.0.0",
+        "database": "ok" if room_ok else "unavailable",
+    }
+    return jsonify(payload), (200 if room_ok else 503)

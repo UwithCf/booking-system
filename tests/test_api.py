@@ -13,6 +13,85 @@ def _future(offset: int = 1) -> str:
     return (date.today() + timedelta(days=offset)).isoformat()
 
 
+# ---------------------------------------------------------------- 响应格式
+
+def test_json_response_is_not_ascii_escaped(app, room):
+    """接口必须直接返回中文。
+
+    Flask 2.3 之后 `JSON_AS_ASCII` 配置项失效，改配置不会报错但也不起
+    作用，中文会变成 `\\u5b9e\\u9a8c`。这个测试盯住实际的字节内容，
+    配置名以后再去变动时会被它拦下来。
+
+    必须依赖 `room` 夹具：空数据库时 `/api/rooms` 返回 `[]`，断言
+    `"实验楼" in raw` 会因为列表里根本没有中文而失败，看起来像编码坏了，
+    其实只是没数据。
+    """
+    raw = app.test_client().get("/api/rooms").get_data(as_text=False)
+    assert "一教".encode() in raw
+    assert b"\\u4e00\\u6559" not in raw
+
+
+def test_security_headers_present(app):
+    """每个响应都要带防嗅探/防点击劫持的头。"""
+    resp = app.test_client().get("/api/rooms")
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["X-Frame-Options"] == "DENY"
+    assert resp.headers["Referrer-Policy"] == "same-origin"
+
+
+def test_cors_only_echoes_exact_origin():
+    """CORS 只回显配置里精确列出的来源。
+
+    用 `startswith` 之类的模糊判断时，`https://evil.example.com.attacker.net`
+    会匹配上 `https://evil.example.com` 的前缀而被放行，等于白名单失效。
+    """
+    from app import create_app
+
+    app = create_app({"CORS_ORIGIN": "https://allowed.example.com", "AUTO_INIT_DB": False})
+    c = app.test_client()
+
+    ok = c.get("/api/rooms", headers={"Origin": "https://allowed.example.com"})
+    assert ok.headers.get("Access-Control-Allow-Origin") == "https://allowed.example.com"
+
+    bad = c.get("/api/rooms", headers={"Origin": "https://allowed.example.com.attacker.net"})
+    assert "Access-Control-Allow-Origin" not in bad.headers
+
+    # 没配 CORS 时任何来源都不该拿到这个头
+    from app import create_app as mk
+
+    plain = mk({"AUTO_INIT_DB": False}).test_client()
+    none_resp = plain.get("/api/rooms", headers={"Origin": "https://anything.example.com"})
+    assert "Access-Control-Allow-Origin" not in none_resp.headers
+
+
+def test_health_reports_database_state(app, room):
+    """/health 必须真查数据库。
+
+    只返回 200 的探活会让「进程活着但数据库用不了」这种最常见的事故
+    看起来一切正常，直到用户报错。
+    """
+    ok = app.test_client().get("/health")
+    assert ok.status_code == 200
+    assert ok.get_json()["database"] == "ok"
+
+
+def test_health_fails_when_database_is_gone(app, room, conn):
+    """数据库不可用时 /health 不能让平台误以为健康。"""
+    import os
+
+    db_path = app.config["DATABASE"]
+    conn.close()
+    os.remove(db_path)
+    # WAL 模式会留下 -wal/-shm，一并清掉才能真正复现「库没了」
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(db_path + suffix):
+            os.remove(db_path + suffix)
+
+    resp = app.test_client().get("/health")
+    assert resp.status_code == 503
+    assert resp.get_json()["ok"] is False
+
+
 # ---------------------------------------------------------------- 认证
 
 def test_register_and_login(client):

@@ -10,7 +10,7 @@ import os
 import secrets
 from pathlib import Path
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 from . import db as db_module
 from .api.pages import bp as pages_bp
@@ -27,12 +27,17 @@ def create_app(config: dict | None = None) -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=_env_flag("BOOKING_COOKIE_SECURE", default=False),
-        JSON_AS_ASCII=False,
-        # 允许前端跨源调试（生产可用 BOOKING_CORS 覆盖）
+        # 允许前端跨源调试（生产留空即为同源，不下发任何 CORS 头）
         CORS_ORIGIN=os.environ.get("BOOKING_CORS", ""),
     )
     if config:
         app.config.update(config)
+
+    # 让接口直接返回中文，而不是 `\u5b9e\u9a8c\u697c`。
+    # Flask 2.3 之后 `JSON_AS_ASCII` 这个配置项已经不再生效（不报错、
+    # 也不起作用），必须改用 `app.json.ensure_ascii`。直接调接口看响应
+    # 会以为中文乱了，其实只是被转义了。
+    app.json.ensure_ascii = False
 
     db_module.init_app(app)
     app.register_blueprint(pages_bp)
@@ -43,7 +48,41 @@ def create_app(config: dict | None = None) -> Flask:
         db_module.init_db(app.config["DATABASE"])
 
     _register_error_handlers(app)
+    _register_security_headers(app)
     return app
+
+
+def _register_security_headers(app: Flask) -> None:
+    """给每个响应补上安全相关的头，以及可选的 CORS 头。
+
+    这个项目正常部署时前后端同源，不需要 CORS；`BOOKING_CORS` 只在
+    想单独调接口调试时才有用。但如果配置了却没人读，那就是个谎——
+    用户以为设了有效，其实一条头都没下发。所以要么真实现，要么删掉，
+    这里选择真实现。
+
+    只回显**精确匹配**的来源，不做前缀/包含判断：`startswith` 那种写法
+    会让 `https://evil-example.com` 匹配到 `https://evil.example.com`
+    的前缀而放行。
+    """
+
+    @app.after_request
+    def _add_headers(resp):
+        # 阻止浏览器把响应猜成别的类型（比如把上传的文件当 HTML 执行）
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # 不允许被嵌进别人的 iframe，避免点击劫持
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        # 跳转到外部站点时不带 Referer，避免把内部地址泄露出去
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+
+        origin = app.config.get("CORS_ORIGIN") or ""
+        if origin:
+            allowed = {o.strip() for o in origin.split(",") if o.strip()}
+            request_origin = request.headers.get("Origin")
+            if request_origin in allowed:
+                resp.headers["Access-Control-Allow-Origin"] = request_origin
+                resp.headers["Access-Control-Allow-Credentials"] = "true"
+                resp.headers["Vary"] = "Origin"
+        return resp
 
 
 def _default_db_path() -> Path:

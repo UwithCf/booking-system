@@ -81,6 +81,7 @@
    | `BOOKING_SECRET` | 一串随机字符 | 会话签名密钥。**必须设置**，否则每次重启都会让所有人掉线 |
    | `BOOKING_DB` | `/home/你的用户名/booking-system/instance/booking.sqlite3` | 数据库绝对路径 |
    | `BOOKING_COOKIE_SECURE` | `1` | HTTPS 下必须为 1，否则 cookie 有被劫持风险 |
+   | `BOOKING_CORS` | 留空 | 只有需要从别的域名调接口时才填，多个用逗号分隔。正常部署前后端同源，**留空** |
 
    生成密钥的方法（在 Bash 控制台）：
 
@@ -148,6 +149,9 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 - [ ] `instance/` 目录不在 Web 可访问路径下（Flask 默认已隔离）
 - [ ] 数据库文件权限为 600（`chmod 600 instance/booking.sqlite3`）
 - [ ] 已确认 `.gitignore` 排除了 `instance/`，数据库不会进仓库
+- [ ] `BOOKING_CORS` 保持留空（除非确实要从别的域名调接口）
+- [ ] 访问 `/health` 返回 `{"ok": true, "database": "ok"}`；返回 503 说明
+      数据库有问题，别当成平台抽风
 
 ---
 
@@ -159,3 +163,5 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 3. **无验证码**：注册接口理论上可被脚本批量调用。若真有滥用，需要加
    IP 频率限制（`flask-limiter`）或邀请码。
 4. **超时释放依赖定时任务**：PythonAnywhere 免费版每天一次，见上文。
+5. **停用房间不会自动取消已有预约**：这是有意的设计，避免用户到门口发现
+   位置没了。管理员在停用时会看到 `affected` 数量，需要自己通知这些人。
