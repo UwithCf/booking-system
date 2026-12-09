@@ -106,6 +106,49 @@
           停用只阻止新预约，已有预约不会被取消，停用后请自行通知受影响的同学。
         </p>
         <div id="admin-rooms" class="admin-rooms"></div>
+
+        <h3>关闭时段（维修 / 节假日）</h3>
+        <p class="hint">
+          关闭后该时段不能再被预约，已有预约不会被取消。关闭整天空房间也是有效的——
+          系统会先补齐时段行再改标志，不会出现「提示成功但其实没关上」。
+        </p>
+        <form id="close-form" class="form room-form">
+          <div class="row2">
+            <label>房间
+              <select name="room_id" id="close-room" required></select>
+            </label>
+            <label>日期<input name="day" type="date" id="close-day" required></label>
+          </div>
+          <div class="row2">
+            <label>起始时段（留空表示全天）
+              <input name="period_from" type="number" min="0" max="23" placeholder="全天">
+            </label>
+            <label>结束时段（不含，留空表示全天）
+              <input name="period_to" type="number" min="0" max="23" placeholder="全天">
+            </label>
+          </div>
+          <div class="admin-actions">
+            <button type="submit" class="primary" name="__action" value="close">关闭时段</button>
+            <button type="submit" class="ghost" name="__action" value="open">重新开放</button>
+          </div>
+        </form>
+
+        <h3>预约策略</h3>
+        <p class="hint">
+          改完立刻生效，不需要重启进程。宽限期同时决定「签到截止时间」和
+          「未签到自动释放时间」，两者永远一致，不会出现能约不能签的空档。
+        </p>
+        <form id="settings-form" class="form room-form">
+          <div class="row2">
+            <label>最多提前几天预约
+              <input name="max_advance_days" type="number" min="1" max="30" required>
+            </label>
+            <label>未签到宽限期（分钟）
+              <input name="hold_minutes" type="number" min="5" max="240" required>
+            </label>
+          </div>
+          <button type="submit" class="primary">保存策略</button>
+        </form>
       </div>
     </section>
   </main>

@@ -8,8 +8,11 @@
    `database is locked`。这两个 PRAGMA 是 SQLite 能承受并发的前提，
    缺一个都会在压测中崩塌。
 4. 预约槽位被**预先物化成行**（见 `schema.sql` 的 `slot` 表），
-   并发控制靠 `UPDATE ... WHERE status='available'` 的原子性，
-   不依赖应用层锁。理由见 `app/services/booking.py` 模块 docstring。
+   并发控制靠 `slot.booked_count` 上一次带条件的 `UPDATE`（判断与自增
+   在同一条语句里完成），不依赖应用层锁。详见
+   `app/services/booking.py` 模块 docstring。
+   注意这里说的是 `booked_count` 计数器，**不是**某个 `status='available'`
+   字段 —— 早期版本文档曾写成后者，但 schema 里从来没有过那一列。
 """
 
 from __future__ import annotations

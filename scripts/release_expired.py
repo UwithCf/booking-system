@@ -1,4 +1,4 @@
-"""定时任务：释放超时未签到的预约。
+"""定时任务：释放超时未签到的预约，并收尾已经结束的预约。
 
 PythonAnywhere 免费版支持「每天一次」的定时任务（Tasks 页面），
 填入：
@@ -17,7 +17,12 @@ PythonAnywhere 免费版支持「每天一次」的定时任务（Tasks 页面�
 再跑也不会误伤未来的预约，所以低频率运行是安全的——只是被占用的名额
 可能多等一会儿才归还。
 
-它只释放状态为 `confirmed` 且从没签到过的预约；已取消、已签到的都不动。
+除了释放，它还会把「已签到且时段已经结束」的预约标记为 `completed`。
+这两件事都是「时间驱动的状态收尾」，必须跑在同一个定时任务里：漏掉
+后者的话，签过到的预约会永远停在 `confirmed`，后台看着像「还没结束」，
+而实际上人早就走了。
+
+它只处理状态为 `confirmed` 的预约；已取消的、已经收过尾的都不动。
 """
 
 from __future__ import annotations
@@ -31,15 +36,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from app.db import connect
-from app.services.booking import release_expired
+from app.services.booking import complete_finished, release_expired
 
 
 def main() -> int:
     db_path = os.environ.get("BOOKING_DB", str(_ROOT / "instance" / "booking.sqlite3"))
     conn = connect(db_path)
     try:
-        count = release_expired(conn)
-        print(f"已释放 {count} 个超时预约")
+        released = release_expired(conn)
+        completed = complete_finished(conn)
+        print(f"已释放 {released} 个超时预约，已结束 {completed} 个到期预约")
     finally:
         conn.close()
     return 0

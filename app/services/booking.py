@@ -1,4 +1,4 @@
-"""预约核心逻辑：抢号、取消、超时释放。
+"""预约核心逻辑：抢号、取消、签到、超时释放、时段开关。
 
 并发模型
 --------
@@ -22,6 +22,24 @@ SQLite 保证单条 UPDATE 的原子性，`rowcount == 0` 就是抢失败。
 
 两个请求都在判断后、写入前通过，结果超卖。这是典型的 check-then-act
 竞态，在单线程测试里看不出来，一压测就现形。
+
+时间语义（踩过坑，别改）
+------------------------
+`day` / `period` / 所有时间戳都是**本地时间**，由 Python 写出。
+绝不在 SQL 里用 `datetime('now')` / `date('now')`：那是 **UTC**，
+和 `day`/`period` 表达的本地时间混用，在中国时区会差 8 小时。
+`_now_text()` 是时间戳的唯一来源。
+
+生命周期
+--------
+    confirmed ──取消──→ cancelled   （名额归还）
+        │
+        ├──未签到且超过截止时间──→ released   （名额归还）
+        └──已签到且时段结束──────→ completed  （名额归还）
+
+名额的唯一口径是 `slot.booked_count`，它等于该时段 `status = 'confirmed'`
+的行数。任何让预约离开 `confirmed` 的路径都必须把 `booked_count` 减回去，
+否则名额会被永久吞掉。
 """
 
 from __future__ import annotations
@@ -33,14 +51,37 @@ from datetime import date, datetime, timedelta
 
 from ..db import transaction
 
-# 预约有效期：创建后多久未签到自动释放。放在这里而不是配置里，
-# 是因为测试要能直接改它；通过 `release_expired(grace_minutes=...)` 传参。
+# ---------------------------------------------------------------------------
+# 时间常量
+# ---------------------------------------------------------------------------
+
+# 一个时段固定 1 小时（period 是整点小时序号）。用于判断「时段是否已结束」。
+SLOT_MINUTES = 60
+
+# 未签到自动释放的宽限期。这个值同时定义了两件事：
+#   1. 签到截止时间 = 时段开始 + 本值；
+#   2. 定时任务的释放判据 = 时段开始 + 本值。
+# 两者必须用同一个数，否则会出现「已经不能签到、但还没被释放」的死区，
+# 用户看到预约还在却点不动签到。历史上这个坑真的存在（签到窗口 15 分钟、
+# 释放宽限 30 分钟，中间 15 分钟用户完全无法操作）。
 DEFAULT_HOLD_MINUTES = 30
+MIN_HOLD_MINUTES = 5
+MAX_HOLD_MINUTES = 240
+
+# 允许提前多久签到。
+CHECKIN_EARLY_MINUTES = 15
 
 # 能提前多少天预约。限制是为了避免有人把未来一整年的时段全占掉。
-MAX_ADVANCE_DAYS = 7
+DEFAULT_MAX_ADVANCE_DAYS = 7
+MIN_ADVANCE_DAYS = 1
+MAX_ADVANCE_DAYS = 30
 
 _PERIOD_LABEL_FMT = "{:02d}:00-{:02d}:00"
+
+# `setting` 表里的键名。这张表存在的意义就是让管理员能在不改代码、
+# 不重启进程的前提下调整上面两个策略值。
+SETTING_MAX_ADVANCE_DAYS = "max_advance_days"
+SETTING_HOLD_MINUTES = "hold_minutes"
 
 
 class BookingError(Exception):
@@ -74,24 +115,120 @@ def _now_text() -> str:
 
     为什么不能直接用 SQL 里的 `datetime('now')`：那是 **UTC**，而
     `day` / `period` 表达的是**本地时间**。两者混用会在中国时区差 8 小时。
-    目前 `created_at` 这类字段只用于展示所以没暴露问题，但只要哪天拿它
-    和 `day`/`period` 算差值，就会得到离谱的结果。统一由 Python 写本地
-    时间，语义只有一种。
+    所以 `created_at` / `closed_at` / `checked_in_at` 一律由 Python 写，
+    语义只有一种。
     """
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def ensure_slots(conn: sqlite3.Connection, room_id: int, day: str) -> int:
+# ---------------------------------------------------------------------------
+# 可配置策略（存在 setting 表，管理端可改）
+# ---------------------------------------------------------------------------
+
+def get_int_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """读一个整数型配置，缺失或脏数据都退回默认值。
+
+    脏数据（比如有人手工把 value 改成 "abc"）不应该让整个接口 500，
+    所以这里只做「能解析且在范围内才采用」的判断。
+    """
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return default
+    try:
+        value = int(row["value"])
+    except (TypeError, ValueError):
+        return default
+    if not minimum <= value <= maximum:
+        return default
+    return value
+
+
+def set_int_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    value: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """写一个整数型配置，越界直接拒绝（不做静默截断，免得管理员以为改成了）。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise BookingError("bad_request", f"{key} 必须是整数") from None
+    if not minimum <= parsed <= maximum:
+        raise BookingError(
+            "bad_request", f"{key} 必须在 {minimum} 到 {maximum} 之间"
+        )
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(parsed)),
+        )
+    return parsed
+
+
+def max_advance_days(conn: sqlite3.Connection) -> int:
+    return get_int_setting(
+        conn,
+        SETTING_MAX_ADVANCE_DAYS,
+        DEFAULT_MAX_ADVANCE_DAYS,
+        minimum=MIN_ADVANCE_DAYS,
+        maximum=MAX_ADVANCE_DAYS,
+    )
+
+
+def hold_minutes(conn: sqlite3.Connection) -> int:
+    return get_int_setting(
+        conn,
+        SETTING_HOLD_MINUTES,
+        DEFAULT_HOLD_MINUTES,
+        minimum=MIN_HOLD_MINUTES,
+        maximum=MAX_HOLD_MINUTES,
+    )
+
+
+def current_settings(conn: sqlite3.Connection) -> dict:
+    """给管理端用的策略快照，带上取值范围，前端就不用把边界硬编码一遍。"""
+    return {
+        "max_advance_days": max_advance_days(conn),
+        "hold_minutes": hold_minutes(conn),
+        "limits": {
+            "max_advance_days": {"min": MIN_ADVANCE_DAYS, "max": MAX_ADVANCE_DAYS},
+            "hold_minutes": {"min": MIN_HOLD_MINUTES, "max": MAX_HOLD_MINUTES},
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 时段行
+# ---------------------------------------------------------------------------
+
+def ensure_slots(
+    conn: sqlite3.Connection, room_id: int, day: str, *, require_active: bool = True
+) -> int:
     """为某房间某天补齐时段行，返回补齐的数量。
 
     时段行必须是「先存在后争抢」，否则 UPDATE 无从下手。用
     `INSERT OR IGNORE` 保证并发补齐时不会互相冲突，也不会重复插入。
     已存在的行（可能已经有人预约）保持原样。
+
+    `require_active=False` 供管理端使用：管理员必须能给一个已经停用的
+    房间预先把时段行建出来（比如停用期间要提前标记节假日关闭）。
     """
-    room = conn.execute(
-        "SELECT open_period, close_period FROM room WHERE id = ? AND active = 1",
-        (room_id,),
-    ).fetchone()
+    sql = "SELECT open_period, close_period FROM room WHERE id = ?"
+    params: tuple = (room_id,)
+    if require_active:
+        sql += " AND active = 1"
+    room = conn.execute(sql, params).fetchone()
     if room is None:
         raise BookingError("room_not_found", "房间不存在或已停用")
 
@@ -111,18 +248,25 @@ def _parse_day(day: str) -> date:
         raise BookingError("bad_day", "日期格式必须是 YYYY-MM-DD") from None
 
 
-def validate_day(day: str) -> date:
-    """校验日期是否落在允许预约的窗口内。"""
+def validate_day(day: str, *, max_advance: int | None = None) -> date:
+    """校验日期是否落在允许预约的窗口内。
+
+    `max_advance` 由调用方从 `setting` 读出后传入；不传就用默认值，
+    这样纯函数式的调用（比如单元测试）不需要连库。
+    """
     parsed = _parse_day(day)
     today = _today()
+    limit = DEFAULT_MAX_ADVANCE_DAYS if max_advance is None else max_advance
     if parsed < today:
         raise BookingError("past_day", "不能预约过去的日期")
-    if (parsed - today).days > MAX_ADVANCE_DAYS:
-        raise BookingError(
-            "too_far", f"最多只能提前 {MAX_ADVANCE_DAYS} 天预约"
-        )
+    if (parsed - today).days > limit:
+        raise BookingError("too_far", f"最多只能提前 {limit} 天预约")
     return parsed
 
+
+# ---------------------------------------------------------------------------
+# 抢号
+# ---------------------------------------------------------------------------
 
 def book(
     conn: sqlite3.Connection,
@@ -138,11 +282,11 @@ def book(
     失败时抛 `BookingError`，由 API 层转成 4xx。成功返回 `BookingResult`。
     """
     now = now or datetime.now()
-    validate_day(day)
+    validate_day(day, max_advance=max_advance_days(conn))
 
     # 过去或正在进行中的时段不允许预约。用 now 而不是 date.today()，
     # 这样测试可以注入固定时间。
-    if datetime.strptime(day, "%Y-%m-%d").date() == now.date() and period <= now.hour:
+    if _parse_day(day) == now.date() and period <= now.hour:
         raise BookingError("past_period", "该时段已经开始，无法预约")
 
     with transaction(conn):
@@ -177,10 +321,11 @@ def book(
         try:
             cur = conn.execute(
                 """
-                INSERT INTO booking (code, user_id, slot_id, room_id, day, period)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO booking
+                    (code, user_id, slot_id, room_id, day, period, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (code, user_id, slot["id"], room_id, day, period),
+                (code, user_id, slot["id"], room_id, day, period, _now_text()),
             )
         except sqlite3.IntegrityError:
             # 唯一索引 uq_booking_user_slot_active 拦住了「同一时段两个房间」。
@@ -222,9 +367,11 @@ def _unique_code(conn: sqlite3.Connection) -> str:
     raise BookingError("code_exhausted", "系统繁忙，请重试")
 
 
-def cancel(
-    conn: sqlite3.Connection, user_id: int, booking_id: int
-) -> str:
+# ---------------------------------------------------------------------------
+# 取消
+# ---------------------------------------------------------------------------
+
+def cancel(conn: sqlite3.Connection, user_id: int, booking_id: int) -> str:
     """取消预约并归还名额，返回被取消的预约码。"""
     with transaction(conn):
         row = conn.execute(
@@ -248,9 +395,17 @@ def cancel(
         return row["code"]
 
 
+# ---------------------------------------------------------------------------
+# 定时任务：释放未签到 + 结束已签到
+# ---------------------------------------------------------------------------
+
+def _slot_start(day: str, period: int) -> datetime:
+    return datetime.strptime(day, "%Y-%m-%d").replace(hour=period)
+
+
 def release_expired(
     conn: sqlite3.Connection,
-    grace_minutes: int = DEFAULT_HOLD_MINUTES,
+    grace_minutes: int | None = None,
     *,
     now: datetime | None = None,
 ) -> int:
@@ -265,12 +420,17 @@ def release_expired(
     才发现位置没了，而这中间没有任何提示。判断依据改成时段开始时间后，
     明天的预约要等到明天那个时段开始 30 分钟后才可能被释放。
 
+    `grace_minutes` 不传时读 `setting`，与签到截止时间共用同一个数，
+    所以「不能签到了」和「被释放了」是同一时刻，不会出现操作死区。
+
     比较放在 Python 里做而不是写进 SQL，是因为 SQLite 的 `datetime('now')`
     是 **UTC**，而 `day`/`period` 表达的是**本地时间**。两者混在一个
     SQL 条件里，在中国时区会差 8 小时，释放时机完全错位。
     """
 
     now = now or datetime.now()
+    grace = hold_minutes(conn) if grace_minutes is None else grace_minutes
+
     # 先粗筛：只取「日期不晚于今天」的待签到预约。明天的预约永远不该
     # 在这个阶段被考虑，一条 SQL 就排除了，不用逐条算时间。
     rows = conn.execute(
@@ -286,25 +446,28 @@ def release_expired(
     expired = []
     for row in rows:
         try:
-            start = datetime.strptime(row["day"], "%Y-%m-%d").replace(
-                hour=row["period"]
-            )
+            start = _slot_start(row["day"], row["period"])
         except ValueError:
             # day 存的是坏数据，不该让整个清理任务崩掉。跳过并继续。
             continue
-        if now > start + timedelta(minutes=grace_minutes):
+        if now > start + timedelta(minutes=grace):
             expired.append(row)
 
     if not expired:
         return 0
 
+    stamp = _now_text()
     with transaction(conn):
         for row in expired:
-            conn.execute(
+            # 带 `status = 'confirmed'` 条件，防止与并发的取消 / 签到互相覆盖。
+            cur = conn.execute(
                 "UPDATE booking SET status = 'released', closed_at = ?, "
                 "close_reason = 'no_checkin' WHERE id = ? AND status = 'confirmed'",
-                (_now_text(), row["id"]),
+                (stamp, row["id"]),
             )
+            if cur.rowcount == 0:
+                # 这一行刚被别的进程改掉了（取消 / 签到），名额已经由那条路径归还。
+                continue
             conn.execute(
                 "UPDATE slot SET booked_count = booked_count - 1 "
                 "WHERE id = ? AND booked_count > 0",
@@ -313,12 +476,76 @@ def release_expired(
     return len(expired)
 
 
+def complete_finished(
+    conn: sqlite3.Connection, *, now: datetime | None = None
+) -> int:
+    """把「已签到且时段已结束」的预约标记为 `completed`，返回数量。
+
+    没有这一步的话，签到过的预约会永远停在 `confirmed`：名次一直被算作
+    「有效预约」，管理端统计偏高，用户列表里也永远显示「已确认」。
+    schema 里定义了 `completed` 状态却从来没人写入，是个真实存在的缺陷。
+
+    这里只改状态并归还名额，不删除记录 —— 历史签到记录是有价值的。
+    """
+    now = now or datetime.now()
+    rows = conn.execute(
+        """
+        SELECT id, slot_id, day, period FROM booking
+         WHERE status = 'confirmed'
+           AND checked_in_at IS NOT NULL
+           AND day <= ?
+        """,
+        (now.date().isoformat(),),
+    ).fetchall()
+
+    finished = []
+    for row in rows:
+        try:
+            end = _slot_start(row["day"], row["period"]) + timedelta(minutes=SLOT_MINUTES)
+        except ValueError:
+            continue
+        if now >= end:
+            finished.append(row)
+
+    if not finished:
+        return 0
+
+    stamp = _now_text()
+    with transaction(conn):
+        for row in finished:
+            cur = conn.execute(
+                "UPDATE booking SET status = 'completed', closed_at = ?, "
+                "close_reason = 'finished' WHERE id = ? AND status = 'confirmed'",
+                (stamp, row["id"]),
+            )
+            if cur.rowcount == 0:
+                continue
+            conn.execute(
+                "UPDATE slot SET booked_count = booked_count - 1 "
+                "WHERE id = ? AND booked_count > 0",
+                (row["slot_id"],),
+            )
+    return len(finished)
+
+
+# ---------------------------------------------------------------------------
+# 签到
+# ---------------------------------------------------------------------------
+
 def check_in(
-    conn: sqlite3.Connection, user_id: int, booking_id: int, *,
+    conn: sqlite3.Connection,
+    user_id: int,
+    booking_id: int,
+    *,
     now: datetime | None = None,
 ) -> str:
-    """签到。只允许在时段开始前后一定窗口内签到。"""
+    """签到。允许在时段开始前 15 分钟到「开始 + 宽限期」之间签到。
+
+    上界刻意等于 `release_expired` 的释放判据，两边读同一个 `setting`。
+    这样不会出现「已经不能签到但预约还显示有效」的 15 分钟死区。
+    """
     now = now or datetime.now()
+    grace = hold_minutes(conn)
     with transaction(conn):
         row = conn.execute(
             "SELECT id, code, day, period, status, checked_in_at FROM booking "
@@ -332,12 +559,18 @@ def check_in(
         if row["checked_in_at"]:
             raise BookingError("already_checked_in", "已签到")
 
-        start = datetime.strptime(row["day"], "%Y-%m-%d").replace(hour=row["period"])
-        # 允许提前 15 分钟到迟到 15 分钟
-        if now < start - timedelta(minutes=15):
-            raise BookingError("too_early", "还没到签到时间")
-        if now > start + timedelta(minutes=15):
-            raise BookingError("too_late", "已超过签到时间，预约将自动释放")
+        try:
+            start = _slot_start(row["day"], row["period"])
+        except ValueError:
+            raise BookingError("bad_request", "预约日期数据异常") from None
+
+        if now < start - timedelta(minutes=CHECKIN_EARLY_MINUTES):
+            raise BookingError(
+                "too_early",
+                f"还没到签到时间，可在时段开始前 {CHECKIN_EARLY_MINUTES} 分钟签到",
+            )
+        if now > start + timedelta(minutes=grace):
+            raise BookingError("too_late", "已超过签到时间，预约将被自动释放")
 
         conn.execute(
             "UPDATE booking SET checked_in_at = ? WHERE id = ?",
@@ -345,6 +578,74 @@ def check_in(
         )
         return row["code"]
 
+
+# ---------------------------------------------------------------------------
+# 管理端：关闭 / 开放时段
+# ---------------------------------------------------------------------------
+
+def set_slots_closed(
+    conn: sqlite3.Connection,
+    room_id: int,
+    day: str,
+    periods: list[int] | None = None,
+    *,
+    closed: bool = True,
+) -> dict:
+    """关闭（或重新开放）某房间某天的时段，返回 {closed, affected}。
+
+    这里必须先 `ensure_slots()`，原因是一个真实踩到的缺陷：
+    时段行是「等到有人点预约时」才被懒创建的，而一个还从没人约过的
+    日期在 `slot` 表里**一行都没有**。此时直接
+    `UPDATE slot SET closed = 1` 影响 0 行却返回成功，管理员以为关掉了，
+    用户照样能约上 —— 静默失败比报错更糟。
+
+    已经存在的预约**不会**被取消（和停用房间同一原则：那是已经做出的
+    承诺）。返回 `affected` 让管理员知道要通知多少人。
+    """
+    validate_day(day, max_advance=max_advance_days(conn))
+
+    with transaction(conn):
+        room = conn.execute(
+            "SELECT open_period, close_period FROM room WHERE id = ?", (room_id,)
+        ).fetchone()
+        if room is None:
+            raise BookingError("room_not_found", "房间不存在")
+
+        ensure_slots(conn, room_id, day, require_active=False)
+
+        flag = 1 if closed else 0
+        if periods:
+            wanted = sorted({int(p) for p in periods})
+            placeholders = ",".join("?" * len(wanted))
+            cur = conn.execute(
+                f"UPDATE slot SET closed = ? WHERE room_id = ? AND day = ? "
+                f"AND period IN ({placeholders})",
+                (flag, room_id, day, *wanted),
+            )
+            affected_sql = (
+                f"SELECT COUNT(*) FROM booking WHERE room_id = ? AND day = ? "
+                f"AND status = 'confirmed' AND period IN ({placeholders})"
+            )
+            affected = conn.execute(
+                affected_sql, (room_id, day, *wanted)
+            ).fetchone()[0]
+        else:
+            cur = conn.execute(
+                "UPDATE slot SET closed = ? WHERE room_id = ? AND day = ?",
+                (flag, room_id, day),
+            )
+            affected = conn.execute(
+                "SELECT COUNT(*) FROM booking WHERE room_id = ? AND day = ? "
+                "AND status = 'confirmed'",
+                (room_id, day),
+            ).fetchone()[0]
+
+    return {"closed": cur.rowcount, "affected": affected}
+
+
+# ---------------------------------------------------------------------------
+# 查询
+# ---------------------------------------------------------------------------
 
 def list_user_bookings(
     conn: sqlite3.Connection,
@@ -371,7 +672,8 @@ def list_user_bookings(
 
     sql = f"""
         SELECT b.id, b.code, b.day, b.period, b.status, b.created_at,
-               b.checked_in_at, r.name AS room_name, r.building
+               b.checked_in_at, b.closed_at, b.close_reason,
+               r.name AS room_name, r.building
           FROM booking b JOIN room r ON r.id = b.room_id
           {where}
          ORDER BY b.day DESC, b.period DESC
@@ -390,7 +692,7 @@ def availability(
     这个标记必须由服务端算，不能让前端从预约列表推 —— 预约列表是分页的，
     第 2 页的预约在前端看不到，会把「已约」错标成「可约」。
     """
-    validate_day(day)
+    validate_day(day, max_advance=max_advance_days(conn))
 
     mine: set[tuple[int, int]] = set()
     if user_id is not None:
@@ -439,4 +741,3 @@ def availability(
             }
         )
     return result
-

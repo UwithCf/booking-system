@@ -29,6 +29,9 @@ def create_app(config: dict | None = None) -> Flask:
         SESSION_COOKIE_SECURE=_env_flag("BOOKING_COOKIE_SECURE", default=False),
         # 允许前端跨源调试（生产留空即为同源，不下发任何 CORS 头）
         CORS_ORIGIN=os.environ.get("BOOKING_CORS", ""),
+        # 所有接口的请求体都只有几十字节的 JSON。设一个上限，避免有人
+        # 拿超大请求体把进程内存打满（超限时 Flask 直接返回 413）。
+        MAX_CONTENT_LENGTH=64 * 1024,
     )
     if config:
         app.config.update(config)
@@ -100,6 +103,44 @@ def _register_error_handlers(app: Flask) -> None:
     from .services.auth import AuthError
     from .services.booking import BookingError
 
+    # 错误码到 HTTP 状态的映射集中放在一张表里，不再用 if/elif 串联。
+    # 这样新增错误码时「忘了配状态」会退化成默认的 409 而不是悄悄变成 200，
+    # 而且一眼能看出哪些码是 404、哪些是状态冲突。
+    _NOT_FOUND = {
+        "not_found",
+        "room_not_found",
+        "no_such_slot",
+    }
+    _BAD_REQUEST = {
+        "bad_day",
+        "past_day",
+        "too_far",
+        "past_period",
+        "bad_request",
+        "too_early",
+        "too_late",
+    }
+    _CONFLICT = {
+        "bad_credentials",
+        "slot_full",
+        "slot_closed",
+        "duplicate_period",
+        "not_cancellable",
+        "not_checkinable",
+        "already_checked_in",
+        "room_name_taken",
+        "code_exhausted",
+    }
+
+    def _booking_status(code: str) -> int:
+        if code in _NOT_FOUND:
+            return 404
+        if code in _BAD_REQUEST:
+            return 400
+        if code in _CONFLICT:
+            return 409
+        return 409
+
     @app.errorhandler(AuthError)
     def _auth_error(exc: AuthError):
         # 认证失败一律 400/401，但错误码区分原因供前端展示。
@@ -109,17 +150,49 @@ def _register_error_handlers(app: Flask) -> None:
 
     @app.errorhandler(BookingError)
     def _booking_error(exc: BookingError):
-        status = 404 if exc.code in {"not_found", "room_not_found", "no_such_slot"} else 409
-        if exc.code in {"bad_day", "past_day", "too_far", "past_period", "bad_request"}:
-            status = 400
-        return jsonify({"ok": False, "code": exc.code, "error": exc.message}), status
+        return (
+            jsonify({"ok": False, "code": exc.code, "error": exc.message}),
+            _booking_status(exc.code),
+        )
 
     @app.errorhandler(404)
     def _not_found(exc):
         return jsonify({"ok": False, "code": "http_404", "error": "接口不存在"}), 404
 
+    @app.errorhandler(405)
+    def _method_not_allowed(exc):
+        # 没有这个处理器时 Flask 返回的是 HTML 错误页，前端 `res.json()`
+        # 会直接抛解析异常，把「方法不对」伪装成「网络错误」。
+        return (
+            jsonify({"ok": False, "code": "http_405", "error": "请求方法不允许"}),
+            405,
+        )
+
+    @app.errorhandler(413)
+    def _payload_too_large(exc):
+        return (
+            jsonify({"ok": False, "code": "http_413", "error": "请求体过大"}),
+            413,
+        )
+
     @app.errorhandler(500)
     def _server_error(exc):
         # 不把堆栈泄露给客户端。真实排查看服务端日志。
+        app.logger.exception("unhandled error")
+        return jsonify({"ok": False, "code": "server_error", "error": "服务器内部错误"}), 500
+
+    @app.errorhandler(Exception)
+    def _unexpected(exc):
+        """兜底：任何没被上面接住的异常都转成 JSON 500。
+
+        没有这一层的话，非 HTTPException 的异常会冒泡成 Flask 的 HTML
+        错误页，前端解析 JSON 失败后只会显示「网络异常」，排查时完全
+        看不出真实原因。注意 HTTPException 必须原样放行，否则 401/404
+        之类的正常状态码会被吞成 500。
+        """
+        from werkzeug.exceptions import HTTPException
+
+        if isinstance(exc, HTTPException):
+            return exc
         app.logger.exception("unhandled error")
         return jsonify({"ok": False, "code": "server_error", "error": "服务器内部错误"}), 500

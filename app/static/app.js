@@ -221,9 +221,13 @@ async function doCheckIn(id) {
   try {
     await api('POST', `/api/bookings/${id}/checkin`);
     toast('签到成功', 'ok');
-    await refresh();
   } catch (err) {
     toast(err.message, 'error');
+  } finally {
+    // 无论成功失败都刷新。失败多半是「已超过签到时间，预约已被释放」，
+    // 这时界面上那条预约已经不该存在了；不刷新的话用户会盯着一个
+    // 已经不存在的预约反复点签到。
+    await refresh().catch((e) => toast(e.message, 'error'));
   }
 }
 
@@ -287,6 +291,7 @@ async function refreshAdmin() {
     return;
   }
   await renderAdminRooms();
+  await refreshSettings();
 }
 
 function renderAdminVisibility() {
@@ -297,6 +302,23 @@ async function renderAdminRooms() {
   const box = $('#admin-rooms');
   const rooms = await api('GET', '/api/admin/rooms');
   box.replaceChildren();
+
+  // 关闭时段表单的房间下拉框复用同一份数据：这里每渲染一次房间列表，
+  // 就把最新的房间集合同步过去，避免出现「刚建的房间不在下拉框里」。
+  const closeSelect = $('#close-room');
+  const previous = closeSelect.value;
+  closeSelect.replaceChildren();
+  for (const room of rooms) {
+    if (!room.active) continue; // 停用的房间没有可关闭的时段
+    const opt = el('option', '', `${room.name}（${room.building || '未标注'}）`);
+    opt.value = String(room.id);
+    closeSelect.append(opt);
+  }
+  if (previous && rooms.some((r) => String(r.id) === previous && r.active)) {
+    closeSelect.value = previous;
+  }
+
+  $('#close-day').value = state.day || new Date().toISOString().slice(0, 10);
 
   if (!rooms.length) {
     box.append(el('div', 'empty', '还没有房间。'));
@@ -340,11 +362,28 @@ async function toggleRoom(room) {
     } else {
       toast('已恢复', 'ok');
     }
-    await renderAdminRooms();
-    await refresh();
   } catch (err) {
     toast(err.message, 'error');
+  } finally {
+    // 失败时同样要刷新：比如房间已被别的管理员删掉，界面还挂着一个
+    // 点不动的「恢复」按钮，用户会以为是自己网络问题。
+    await renderAdminRooms().catch(() => {});
+    await refresh().catch(() => {});
   }
+}
+
+async function refreshSettings() {
+  if (!state.user?.is_admin) return;
+  const data = await api('GET', '/api/admin/settings');
+  const form = $('#settings-form');
+  form.elements.max_advance_days.value = data.max_advance_days;
+  form.elements.hold_minutes.value = data.hold_minutes;
+  // 把服务端允许的范围同步到 input 的 min/max 上，前端提示和后端校验
+  // 用的是同一组数字，改后端常量时前端不用跟着改。
+  form.elements.max_advance_days.min = data.limits.max_advance_days.min;
+  form.elements.max_advance_days.max = data.limits.max_advance_days.max;
+  form.elements.hold_minutes.min = data.limits.hold_minutes.min;
+  form.elements.hold_minutes.max = data.limits.hold_minutes.max;
 }
 
 function bindAdmin() {
@@ -365,9 +404,71 @@ function bindAdmin() {
   $('#release-btn').addEventListener('click', async () => {
     try {
       const res = await api('POST', '/api/admin/release-expired');
-      toast(`已释放 ${res.released} 条超时预约`, 'ok');
+      const parts = [`释放 ${res.released} 条超时预约`];
+      if (res.completed) parts.push(`结束 ${res.completed} 条已签到预约`);
+      toast(parts.join('，'), 'ok');
       await refresh();
       await refreshAdmin();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#close-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    // submit 按钮的 value 区分「关闭」和「重新开放」两个动作
+    const action = e.submitter?.value || 'close';
+    const fd = new FormData(e.target);
+    const body = {
+      room_id: Number(fd.get('room_id')),
+      day: String(fd.get('day') || ''),
+    };
+    const from = fd.get('period_from');
+    const to = fd.get('period_to');
+    // 起止都填了才转成时段列表；只填一个算输入不完整，提示而不是猜
+    if (from !== '' || to !== '') {
+      if (from === '' || to === '') {
+        toast('起止时段要么都填，要么都留空（表示全天）', 'error');
+        return;
+      }
+      const start = Number(from);
+      const end = Number(to);
+      if (!(end > start)) {
+        toast('结束时段必须大于起始时段', 'error');
+        return;
+      }
+      const periods = [];
+      for (let p = start; p < end; p += 1) periods.push(p);
+      body.periods = periods;
+    }
+    try {
+      const res = await api(
+        'POST',
+        action === 'open' ? '/api/admin/slots/open' : '/api/admin/slots/close',
+        body,
+      );
+      const verb = action === 'open' ? '开放' : '关闭';
+      toast(res.affected > 0
+        ? `已${verb} ${res.closed} 个时段，还有 ${res.affected} 条有效预约受影响`
+        : `已${verb} ${res.closed} 个时段`, 'ok');
+      await refresh();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('POST', '/api/admin/settings', {
+        max_advance_days: Number(fd.get('max_advance_days')),
+        hold_minutes: Number(fd.get('hold_minutes')),
+      });
+      toast('策略已保存', 'ok');
+      await loadDays();
+      await refresh();
+      await refreshSettings();
     } catch (err) {
       toast(err.message, 'error');
     }

@@ -316,6 +316,97 @@ def _run(db_path: Path, check) -> None:
         future = [b for b in body["data"]["items"] if b["status"] == "confirmed"]
         check(len(future) >= 1, f"仍有 {len(future)} 条待用预约（未被超时任务误删）")
 
+        print("[15] 关闭一个从没人约过的日期")
+        # 缺陷 A 的原始复现路径：slot 行是懒创建的，直接 UPDATE 会
+        # 影响 0 行却返回成功。必须验证「关完之后真的约不上」。
+        #
+        # 时段数按房间自己的营业时间算，不能写死 14：`rooms[0]` 是按
+        # `kind, name` 排序后的第一个，可能是实验楼那种 08:00-18:00 的
+        # 房间（10 个时段），写死 14 会让这条检查假失败。
+        expected_slots = room["close_period"] - room["open_period"]
+        close_day = (date.today() + timedelta(days=3)).isoformat()
+        st, body = call(
+            "POST", "/api/admin/slots/close",
+            {"room_id": room["id"], "day": close_day},
+        )
+        check(st == 200 and body["data"]["closed"] == expected_slots,
+              f"关闭 status={st} closed={body.get('data', {}).get('closed')}"
+              f"（应为 {expected_slots}）")
+        st, body = call(
+            "POST", "/api/bookings",
+            {"room_id": room["id"], "day": close_day, "period": 10},
+        )
+        check(st == 409 and body["code"] == "slot_closed", f"关后预约被拒 -> {st}")
+
+        st, body = call("GET", f"/api/availability?day={close_day}")
+        target = next(r for r in body["data"]["rooms"] if r["room_id"] == room["id"])
+        check(all(s["closed"] for s in target["slots"]), "网格显示为已关闭")
+
+        print("[16] 重新开放后可以再约")
+        st, body = call(
+            "POST", "/api/admin/slots/open",
+            {"room_id": room["id"], "day": close_day},
+        )
+        check(
+            st == 200 and body["data"]["closed"] == expected_slots,
+            f"开放 status={st} 解开 {body.get('data', {}).get('closed')} 个",
+        )
+        st, _ = call(
+            "POST", "/api/bookings",
+            {"room_id": room["id"], "day": close_day, "period": 10},
+        )
+        check(st == 201, f"开放后可约 -> {st}")
+
+        print("[17] 预约策略读写")
+        st, body = call("GET", "/api/admin/settings")
+        d = body["data"]
+        check(st == 200 and d["max_advance_days"] >= 1, f"读策略 -> {d.get('max_advance_days')}")
+        check("limits" in d, "带取值范围")
+
+        st, body = call(
+            "POST", "/api/admin/settings",
+            {"max_advance_days": 2, "hold_minutes": 45},
+        )
+        check(
+            st == 200 and body["data"]["hold_minutes"] == 45,
+            f"写策略 -> {st}/{body.get('data', {}).get('hold_minutes')}",
+        )
+
+        st, body = call("GET", "/api/days")
+        check(len(body["data"]) == 3, f"日期数随策略变化 -> {len(body['data'])}")
+
+        # 调小之后，原本合法的远期日期要立刻被拒
+        st, body = call(
+            "POST", "/api/bookings",
+            {"room_id": room["id"], "day": (date.today() + timedelta(days=5)).isoformat(),
+             "period": 11},
+        )
+        check(st == 400 and body["code"] == "too_far", f"超期预约被拒 -> {st}")
+
+        for payload, want in [
+            ({"max_advance_days": 0}, 400),
+            ({"hold_minutes": 9999}, 400),
+        ]:
+            st, _ = call("POST", "/api/admin/settings", payload)
+            check(st == want, f"{payload} -> {st}")
+
+        # 改回默认值，免得影响后面的检查
+        call("POST", "/api/admin/settings",
+             {"max_advance_days": 7, "hold_minutes": 30})
+
+        print("[18] 405 / 413 也走 JSON 错误格式")
+        # 前端所有请求都先 res.json()。服务器要是返回 Flask 默认的 HTML
+        # 错误页，前端解析会抛异常，用户看到「服务器返回了无法解析的内容」
+        # ——把真正的原因（方法不对 / 请求体太大）完全盖住了。
+        st, body = call("DELETE", "/api/rooms")
+        check(st == 405 and body["code"] == "http_405", f"405 -> {st}/{body.get('code')}")
+
+        st, body = call(
+            "POST", "/api/login",
+            {"student_no": "x" * 100000, "password": "y"},
+        )
+        check(st == 413 and body["code"] == "http_413", f"413 -> {st}/{body.get('code')}")
+
 
 if __name__ == "__main__":
     sys.exit(main())

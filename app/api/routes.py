@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date, timedelta
 
 from flask import Blueprint, jsonify, request, session
@@ -147,10 +148,14 @@ def availability():
 
 @bp.get("/days")
 def days():
-    """可预约日期列表，供前端渲染日期切换。"""
+    """可预约日期列表，供前端渲染日期切换。
+
+    天数由 `setting.max_advance_days` 决定，管理端改完刷新页面就生效。
+    """
     today = date.today()
+    limit = booking_svc.max_advance_days(get_db())
     out = []
-    for offset in range(booking_svc.MAX_ADVANCE_DAYS + 1):
+    for offset in range(limit + 1):
         d = today + timedelta(days=offset)
         out.append({"day": d.isoformat(), "label": f"{d.month}月{d.day}日"})
     return _ok(out)
@@ -164,14 +169,11 @@ def days():
 @login_required
 def create_booking():
     body = _json_body()
-    try:
-        period = int(body.get("period"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "code": "bad_period", "error": "时段参数非法"}), 400
-    try:
-        room_id = int(body.get("room_id"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "code": "bad_room", "error": "房间参数非法"}), 400
+    # 统一走 `_as_int`，和其余接口的错误码风格保持一致（bad_request + 人话）。
+    # 以前这里是手写的 try/except，返回 bad_period / bad_room，前端得为
+    # 同一个「参数不是整数」的错误维护三套分支。
+    period = _as_int(body.get("period"), "时段", minimum=0, maximum=23)
+    room_id = _as_int(body.get("room_id"), "房间编号", minimum=1, maximum=10**9)
 
     result = booking_svc.book(
         get_db(),
@@ -272,38 +274,119 @@ def create_room():
 
     db = get_db()
     with db:  # 单条语句无需显式事务
-        cur = db.execute(
-            "INSERT INTO room (name, building, capacity, kind, open_period, close_period, note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                name,
-                str(body.get("building", "")).strip(),
-                capacity,
-                kind,
-                open_period,
-                close_period,
-                str(body.get("note", "")),
-            ),
-        )
+        try:
+            cur = db.execute(
+                "INSERT INTO room (name, building, capacity, kind, open_period, close_period, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    name,
+                    str(body.get("building", "")).strip(),
+                    capacity,
+                    kind,
+                    open_period,
+                    close_period,
+                    str(body.get("note", "")),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # room.name 上有 UNIQUE 约束。不接住这个异常的话，管理员建一个
+            # 重名房间会直接 500 —— 而重名是个再正常不过的输入失误，
+            # 应该是 409 + 人话提示，不是「服务器内部错误」。
+            raise booking_svc.BookingError(
+                "room_name_taken", f"房间名称「{name}」已存在，请换一个"
+            ) from None
     return _ok({"id": cur.lastrowid}), 201
 
 
 @bp.post("/admin/slots/close")
 @admin_required
 def close_slots():
-    """关闭某房间某天（维修 / 节假日）。"""
+    """关闭某房间某天（维修 / 节假日），可只关指定时段。
+
+    以前这里是直接 `UPDATE slot SET closed = 1`，对一个还从没人预约过的
+    日期会更新 0 行却返回成功 —— 管理员以为关掉了，用户照样能约上。
+    真正的逻辑在 `booking_svc.set_slots_closed()`：它先补齐时段行再改标志。
+    """
     body = _json_body()
     room_id = _as_int(body.get("room_id"), "房间编号", minimum=1, maximum=10**9)
     day = str(body.get("day", ""))
-    booking_svc.validate_day(day)  # 非法日期在写库前就拦掉
+    booking_svc.validate_day(day, max_advance=booking_svc.max_advance_days(get_db()))
 
+    periods = body.get("periods")
+    if periods is not None:
+        if not isinstance(periods, list) or not periods:
+            raise booking_svc.BookingError(
+                "bad_request", "periods 必须是非空数组，不传则关闭全天"
+            )
+        periods = [
+            _as_int(p, "时段", minimum=0, maximum=23) for p in periods
+        ]
+
+    result = booking_svc.set_slots_closed(
+        get_db(), room_id, day, periods, closed=True
+    )
+    return _ok(result)
+
+
+@bp.post("/admin/slots/open")
+@admin_required
+def open_slots():
+    """重新开放某房间某天（撤销 `/admin/slots/close`）。"""
+    body = _json_body()
+    room_id = _as_int(body.get("room_id"), "房间编号", minimum=1, maximum=10**9)
+    day = str(body.get("day", ""))
+    booking_svc.validate_day(day, max_advance=booking_svc.max_advance_days(get_db()))
+
+    periods = body.get("periods")
+    if periods is not None:
+        if not isinstance(periods, list) or not periods:
+            raise booking_svc.BookingError(
+                "bad_request", "periods 必须是非空数组，不传则开放全天"
+            )
+        periods = [
+            _as_int(p, "时段", minimum=0, maximum=23) for p in periods
+        ]
+
+    result = booking_svc.set_slots_closed(
+        get_db(), room_id, day, periods, closed=False
+    )
+    return _ok(result)
+
+
+@bp.get("/admin/settings")
+@admin_required
+def get_settings():
+    """预约策略：可提前天数、未签到宽限期。"""
+    return _ok(booking_svc.current_settings(get_db()))
+
+
+@bp.post("/admin/settings")
+@admin_required
+def update_settings():
+    """改预约策略。
+
+    这两个值以前是模块级常量，改一次要动代码 + 重启进程。放进 `setting`
+    表之后，管理员在页面上就能调，而且不需要重启。
+    """
+    body = _json_body()
     db = get_db()
-    with db:
-        db.execute(
-            "UPDATE slot SET closed = 1 WHERE room_id = ? AND day = ?",
-            (room_id, day),
+    if "max_advance_days" in body:
+        booking_svc.set_int_setting(
+            db,
+            booking_svc.SETTING_MAX_ADVANCE_DAYS,
+            body["max_advance_days"],
+            minimum=booking_svc.MIN_ADVANCE_DAYS,
+            maximum=booking_svc.MAX_ADVANCE_DAYS,
         )
-    return _ok()
+    if "hold_minutes" in body:
+        booking_svc.set_int_setting(
+            db,
+            booking_svc.SETTING_HOLD_MINUTES,
+            body["hold_minutes"],
+            minimum=booking_svc.MIN_HOLD_MINUTES,
+            maximum=booking_svc.MAX_HOLD_MINUTES,
+        )
+    return _ok(booking_svc.current_settings(db))
 
 
 @bp.post("/admin/rooms/<int:room_id>/active")
@@ -334,14 +417,17 @@ def set_room_active(room_id: int):
 
         affected = 0
         if not active:
-            # 统计还会受到影响的有效预约（今天及以后）
+            # 统计还会受到影响的有效预约（今天及以后）。
+            # 这里传 Python 算出来的本地日期，不用 SQL 的 date('now') ——
+            # 那是 UTC，在中国时区凌晨 0 点到 8 点之间会算成「昨天」，
+            # 于是把昨天的预约也算进受影响数量里，报给管理员一个虚高的数字。
             affected = db.execute(
                 """
                 SELECT COUNT(*) FROM booking b
                  WHERE b.room_id = ? AND b.status = 'confirmed'
-                   AND b.day >= date('now')
+                   AND b.day >= ?
                 """,
-                (room_id,),
+                (room_id, date.today().isoformat()),
             ).fetchone()[0]
     return _ok({"active": active, "affected": affected})
 
@@ -349,8 +435,11 @@ def set_room_active(room_id: int):
 @bp.post("/admin/release-expired")
 @admin_required
 def release_expired():
-    count = booking_svc.release_expired(get_db())
-    return _ok({"released": count})
+    """手动跑一次定时任务（释放超时未签到 + 结束已签到的）。"""
+    db = get_db()
+    released = booking_svc.release_expired(db)
+    completed = booking_svc.complete_finished(db)
+    return _ok({"released": released, "completed": completed})
 
 
 @bp.get("/admin/stats")
@@ -363,7 +452,13 @@ def stats():
           (SELECT COUNT(*) FROM booking WHERE status = 'confirmed') AS active_bookings,
           (SELECT COUNT(*) FROM booking) AS total_bookings,
           (SELECT COUNT(*) FROM "user") AS users,
-          (SELECT COUNT(*) FROM room WHERE active = 1) AS rooms
+          (SELECT COUNT(*) FROM room WHERE active = 1) AS rooms,
+          (SELECT COUNT(*) FROM booking WHERE status = 'completed') AS completed_bookings,
+          (SELECT COUNT(*) FROM booking WHERE status = 'released') AS released_bookings
         """
     ).fetchone()
-    return _ok(dict(row))
+    data = dict(row)
+    # 统计口径要能自己解释：`active_bookings` 只算 confirmed，把已完成和
+    # 已释放的也列出来，管理员才不会觉得「总数怎么和有效数对不上」。
+    data["settings"] = booking_svc.current_settings(db)
+    return _ok(data)

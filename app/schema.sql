@@ -8,6 +8,11 @@
 -- 那会产生 check-then-act 竞态，在并发下必然超卖。
 --
 -- `booking` 表保存预约流水，取消时不删行而是改 status，保留审计。
+--
+-- 时间字段一律是**本地时间**。默认值写成 `datetime('now','localtime')`
+-- 而不是 `datetime('now')`：后者是 UTC，和 `day`/`period` 表达的本地
+-- 时间混在一起，在中国时区会差 8 小时。应用层写入时也统一用 Python
+-- 的本地时间（见 booking._now_text），这里的默认值只是兜底。
 
 CREATE TABLE IF NOT EXISTS "user" (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -16,7 +21,7 @@ CREATE TABLE IF NOT EXISTS "user" (
     password_hash TEXT    NOT NULL,
     role          TEXT    NOT NULL DEFAULT 'student'
                           CHECK (role IN ('student', 'admin')),
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS room (
@@ -67,7 +72,7 @@ CREATE TABLE IF NOT EXISTS booking (
     status        TEXT    NOT NULL DEFAULT 'confirmed'
                           CHECK (status IN ('confirmed', 'cancelled', 'released', 'completed')),
     checked_in_at TEXT,
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
     closed_at     TEXT,
     close_reason  TEXT    NOT NULL DEFAULT ''
 );
@@ -83,8 +88,17 @@ CREATE INDEX IF NOT EXISTS idx_booking_room_status_day
 CREATE UNIQUE INDEX IF NOT EXISTS uq_booking_user_slot_active
     ON booking (user_id, day, period) WHERE status = 'confirmed';
 
--- 运行期计数与配置，便于后台观测
+-- 运行期配置（不写死在代码里、改了不用重启进程那一类）。
+-- 目前使用两个键：
+--   max_advance_days  最高可提前几天预约
+--   hold_minutes      未签到自动释放的宽限期，同时等于签到截止时间
+-- 读写都走 booking.get_int_setting / set_int_setting，带范围校验。
+-- 这张表以前被建出来却没人读写，属于「说了要做却没做」的假功能。
 CREATE TABLE IF NOT EXISTS setting (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- 初始值。用 INSERT OR IGNORE 保证重复初始化不会覆盖管理员改过的值。
+INSERT OR IGNORE INTO setting (key, value) VALUES ('max_advance_days', '7');
+INSERT OR IGNORE INTO setting (key, value) VALUES ('hold_minutes', '30');
