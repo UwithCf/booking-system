@@ -13,9 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.10 是 Windows 上常见的版本，3.12 是我们本地开发用的版本。
-        # 同时测两端可以提前发现「本地能过、服务器上炸」的语法差异。
-        python-version: ["3.10", "3.12"]
+        # 3.10 是 Windows 上常见的版本，3.12 是本地开发用的版本，
+        # 3.13 是 PythonAnywhere 线上实际跑的版本（2026-12 实测）。
+        # 线上那一个必须进矩阵：只在 3.10/3.12 上绿的测试，不能证明线上能跑。
+        python-version: ["3.10", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4

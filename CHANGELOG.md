@@ -5,6 +5,31 @@
 
 ## [Unreleased]
 
+### 部署上线（首次真实部署）
+
+- **已在真实的 PythonAnywhere 免费号上从零跑通**，线上地址
+  <https://UwithCf.pythonanywhere.com>。环境：Python 3.13.1、Flask 3.1.3、
+  Web App 到期 2027-01-10、Let's Encrypt 证书到期 2027-06-10（自动续期）。
+  `docs/DEPLOY.md` 里标注「实测」的段落是照着做一遍之后回填的，不是照着
+  代码猜的。
+- 新增 `tools/pa_check.py`：对任意已部署实例跑 **26 项端到端自检** —— 探活、
+  首页、房间列表、**中文名 UTF-8 往返无损**、注册登录、预约、重复预约被拒、
+  取消、未登录越权、安全响应头。默认目标就是上面那个线上地址。
+- `docs/DEPLOY.md` 三处修正：
+  - Python 版本 3.10 → **3.13**（PA 上 `python3` 默认就是 3.13.1）；
+  - WSGI 文件路径写明是 `/var/www/用户名_pythonanywhere_com_wsgi.py`，
+    且**用户名是全小写**（`UwithCf` → `uwithcf_...`）；
+  - `BOOKING_SECRET` 单独强调为**必须**：WSGI 文件里给 `BOOKING_DB` 与
+    `BOOKING_COOKIE_SECURE` 兜了底，但密钥没有兜底值，不填则每次重载都换
+    随机密钥，已登录用户全部掉线。
+- 新增「用 HTTP API 完成整套部署」一节，记录实测调用顺序与四个坑：
+  `PATCH /webapps/{domain}/` 必须 JSON（表单编码 415），
+  `POST /webapps/` 反而要表单编码（JSON 报 `missing_domain_name_error`），
+  Flask 3.1 起 `__version__` 已废弃，以及**控制台回显中文是乱码不等于数据坏了**
+  （终端按 Latin-1 解 UTF-8；验证数据必须走 HTTP，不能看控制台）。
+- 已知限制补两条：免费号 Web App **一个月不用被停用**（到期日写在 Web 页面
+  顶部）、**每天 100 CPU 秒**用尽后返回 503 直到 UTC 06:00 重置。
+
 ### 部署文档纠错
 
 - **PythonAnywhere 免费版条款在 2025-12 改了**，`docs/DEPLOY.md` 里「每天一次

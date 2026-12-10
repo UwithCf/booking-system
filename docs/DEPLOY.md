@@ -3,6 +3,14 @@
 本项目的部署目标是**不花钱、不绑卡**。已验证的可行方案是 PythonAnywhere
 免费版；其他平台附在最后供参考。
 
+> **本指南已在真实免费号上完整跑通**（2026-12-10），线上地址
+> <https://UwithCf.pythonanywhere.com>。下面标注「实测」的段落是照着做
+> 一遍之后回填的，与界面上的按钮名一一对应；`tools/pa_check.py` 可以对
+> 任意已部署实例跑 26 项端到端自检。
+>
+> 环境实测值：Python **3.13.1**、Flask **3.1.3**、Web App 到期
+> **2027-01-10**、Let's Encrypt 证书到期 **2027-06-10**（自动续期）。
+
 ---
 
 ## 方案 A：PythonAnywhere 免费版（推荐，已验证可达）
@@ -46,9 +54,14 @@
 3. **创建虚拟环境并装依赖**：
 
    ```bash
-   mkvirtualenv --python=/usr/bin/python3.10 booking-env
+   mkvirtualenv --python=/usr/bin/python3.13 booking-env
    pip install -r requirements.txt
    ```
+
+   > **实测**：`python3` 默认就是 3.13.1，服务器上 3.7–3.13 全都有。
+   > `requirements.txt` 只有 Flask 一个直接依赖，实测装出来是 3.1.3。
+   > `mkvirtualenv` 在建环境时会顺带装 pip/setuptools/wheel，**大约要
+   > 40 秒**，控制台在这期间看起来像「卡住没反应」，别急着 Ctrl-C。
 
 4. **初始化数据库**：
 
@@ -58,11 +71,17 @@
 
    这会建表、插入示例房间、创建管理员 `admin / admin12345`。
 
+   > **实测**：脚本会打印「库结构已是最新」「房间: 新增 4 个」「管理员已创建」。
+   > 在 PythonAnywhere 的网页控制台里中文会显示成 `æ°æ®åº` 这样的乱码，
+   > 那是终端按 Latin-1 解读 UTF-8 的结果，**数据库里存的没问题** ——
+   > 用浏览器访问 `/api/rooms` 看到的就是正常中文。下面第 8 步的自检脚本
+   > 专门有一条断言用来区分这两种情况。
+
 5. **配置 Web App**：
 
    - 打开 **Web** 标签页 → **Add a new web app**
    - 选 **Manual configuration**（不要选 Flask 模板，它会生成一个我们不认识的骨架）
-   - Python 版本选 **3.10**
+   - Python 版本选 **3.13**
    - 在 **Code** 区域，把 `Source code` 设成项目目录，例如 `/home/你的用户名/booking-system`
    - 在 **Virtualenv** 填 `/home/你的用户名/.virtualenvs/booking-env`
 
@@ -70,14 +89,22 @@
    把内容**整个替换**成：
 
    ```python
+   import os
    import sys
 
    path = "/home/你的用户名/booking-system"
    if path not in sys.path:
        sys.path.insert(0, path)
 
+   os.environ.setdefault("BOOKING_COOKIE_SECURE", "1")
+   os.environ.setdefault("BOOKING_DB", path + "/instance/booking.sqlite3")
+
    from app.wsgi import application
    ```
+
+   > **实测**：这个文件的实际路径是 `/var/www/用户名_pythonanywhere_com_wsgi.py`，
+   > 而且**用户名是全小写**的（`UwithCf` → `uwithcf_...`）。用 API 或脚本
+   > 写它时别按登录名的大小写去拼，先 `ls /var/www/` 看一眼。
 
    这里导入的是仓库里的 `app/wsgi.py`，不是在这里重新拼一遍
    `create_app()`。原因：那一行逻辑（补 `sys.path`、建应用、同时暴露
@@ -105,10 +132,47 @@
    python -c "import secrets; print(secrets.token_hex(32))"
    ```
 
+   > **实测**：第 6 步的 WSGI 文件里已经用 `os.environ.setdefault()` 兜了
+   > `BOOKING_DB` 与 `BOOKING_COOKIE_SECURE` 两项，所以这两项**不填也能跑**
+   > （线上验证过）。`BOOKING_SECRET` 没有兜底值，**必须在这里填**：不填的话
+   > 应用每次重新加载都会换一个随机密钥，已登录的人全部掉线，管理员改的
+   > 密码也会因为 `token_version` 会话失效而看起来「没生效」。
+
 8. **Reload**，然后访问 `https://你的用户名.pythonanywhere.com`。
+
+   > **实测**：打开 Web 页面后先看 `/var/www/用户名_pythonanywhere_com_wsgi.py`
+   > 是不是你第 6 步写的那份。第一次创建 Web App 时 PythonAnywhere 会生成一个
+   > 默认模板（里面是 `# This file contains the WSGI configuration required to
+   > serve your web app`），覆盖不彻底就会 502。
+
+   **本仓库提供了自检脚本**，可以一次跑完 26 项端到端检查：
+
+   ```bash
+   # 在你自己电脑上跑，不是服务器上
+   python tools/pa_check.py --base https://你的用户名.pythonanywhere.com
+   ```
+
+   它覆盖探活、房间列表、中文名往返、注册登录、预约、重复预约被拒、取消、
+   未登录越权、安全响应头。中文那条专门抓编码事故——PowerShell 的
+   `Invoke-RestMethod` 会按 Latin-1 解 JSON，把正常的 `部署自检` 显示成
+   `é¨ç½²èªæ£`，看起来像服务端存坏了，其实没坏。
 
 9. **立刻修改管理员密码**：登录 `admin / admin12345` 后调用改密接口，或用
    下方「安全清单」里的方式。
+
+   ```bash
+   # 先登录拿 cookie，再改密（改密会把 token_version 加一，旧会话全部失效）
+   curl -c c.txt -X POST https://你的用户名.pythonanywhere.com/api/login \
+        -H 'Content-Type: application/json' \
+        -d '{"student_no":"admin","password":"admin12345"}'
+   curl -b c.txt -X POST https://你的用户名.pythonanywhere.com/api/password \
+        -H 'Content-Type: application/json' \
+        -d '{"old_password":"admin12345","new_password":"换成你自己的强密码"}'
+   ```
+
+   > **实测**：改完之后用旧密码登录必须返回 **401**，用新密码返回 200 且
+   > `is_admin` 为 true。只改库不验证这一步，很容易出现「以为改了、其实连的
+   > 是另一个库」的情况。
 
 ### 释放超时预约
 
@@ -143,6 +207,42 @@
 ```
 
 付费版可以设成每小时一次，老免费号只能每天一次。
+
+### 用 HTTP API 完成整套部署（可选）
+
+如果不想在网页上一步步点，PythonAnywhere 提供了完整的 REST API，可以脚本化。
+先到 **Account → API Token** 建一个 token，之后所有请求带
+`Authorization: Token <token>`。
+
+> 一个绕不开的限制：**`POST /consoles/` 只创建控制台对象，不会启动进程**，
+> 官方原文是「NB does not actually start the process. Only connecting to the
+> console in a browser will do that.」所以第一次必须由本人在浏览器里点开
+> 那个 Bash 控制台，之后 `send_input` 才真正执行命令。
+
+实测可用的调用顺序（`{u}` 换成你的用户名）：
+
+| 步骤 | 请求 |
+|---|---|
+| 查额度 | `GET /api/v0/user/{u}/cpu/` |
+| 建控制台 | `POST /api/v0/user/{u}/consoles/`（需先在浏览器打开它） |
+| 跑命令 | `POST /api/v0/user/{u}/consoles/{id}/send_input/`，body `input=命令\n` |
+| 读输出 | `GET /api/v0/user/{u}/consoles/{id}/get_latest_output/`（只回约 500 字符） |
+| 建 Web App | `POST /api/v0/user/{u}/webapps/`，body `domain_name=xxx.pythonanywhere.com&python_version=python313` |
+| 改配置 | `PATCH /api/v0/user/{u}/webapps/{domain}/`，**必须是 JSON**（否则 415） |
+| 上线 | `POST /api/v0/user/{u}/webapps/{domain}/reload/` |
+| 证书 | `POST /api/v0/user/{u}/webapps/{domain}/ssl/`，body `cert_type=letsencrypt-auto-renew` |
+
+踩过的坑，记下来省得重踩：
+
+- `PATCH /webapps/{domain}/` 用表单编码会返回 **415 Unsupported Media Type**，
+  必须带 `Content-Type: application/json` 和真正的 JSON body。
+- `POST /webapps/` 用 JSON body 会报 **400 missing_domain_name_error**，
+  这个端点反而要表单编码。两个端点要的格式不一样，别想当然。
+- 虚拟环境里的 Flask 版本是 **3.1.3**，此时 `flask.__version__` 已废弃
+  （会打 `DeprecationWarning`），要查版本请用
+  `importlib.metadata.version("flask")`。
+- 控制台回显中文是乱码（`æ°æ®åº`），这是终端按 Latin-1 解读 UTF-8，
+  不代表数据坏了。验证数据必须走 HTTP 接口，别看着控制台输出下判断。
 
 ---
 
@@ -203,6 +303,12 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 - [ ] 响应头里有 `Content-Security-Policy`（用浏览器 F12 的 Network 面板看一眼
       任意响应即可）。这条头只允许同源资源，所以**如果你在模板里加过内联脚本
       或 CDN 链接，页面会直接白屏**——那是 CSP 在起作用，不是服务器坏了
+- [ ] 跑一遍 `python tools/pa_check.py --base https://你的域名`，26 项全过
+
+> 上面这些在真实免费号上逐条验过（2026-12-10）。其中响应头三项
+> （`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、
+> `Content-Security-Policy`）与 `force_https` 的 302 跳转，都是站点起来之后
+> 直接 `curl -I` 确认的，不是照着代码抄的清单。
 
 ### 关于登录节流为什么按学号、不按 IP
 
@@ -240,3 +346,9 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 4. **超时释放依赖定时任务**：PythonAnywhere 免费版没有定时任务，见上文。
 5. **停用房间不会自动取消已有预约**：这是有意的设计，避免用户到门口发现
    位置没了。管理员在停用时会看到 `affected` 数量，需要自己通知这些人。
+6. **免费号一个月不用会被停用**：Web App 的到期日就写在 Web 页面顶部
+   （实测创建当天是 2027-01-10）。到期前打开一次控制台就能续期，
+   **过期后网站直接下线**，放在简历上的链接会变成 404。
+7. **每天 100 CPU 秒**：实测自检脚本跑一轮会消耗几秒。正常演示够用，
+   但如果有人写脚本刷接口，一天的额度会被很快吃完，之后站点返回 503
+   直到第二天 UTC 06:00 重置。

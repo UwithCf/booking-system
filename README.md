@@ -3,7 +3,7 @@
 [![GitHub](https://img.shields.io/badge/GitHub-UwithCf%2Fbooking--system-181717?logo=github)](https://github.com/UwithCf/booking-system)
 [![Gitee](https://img.shields.io/badge/Gitee-shi--yuanxiang%2Fbooking--system-C71D23?logo=gitee)](https://gitee.com/shi-yuanxiang/booking-system)
 [![CI](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml/badge.svg)](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)](.github/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12%20%7C%203.13-blue)](.github/workflows/ci.yml)
 
 > CI 徽章是**真实**的：它直接读 GitHub Actions 的运行结果，不是手写图片。
 > 测试或 lint 挂了徽章自己变红。所以这里不放「tests 40 passed」这类
@@ -15,6 +15,8 @@ PythonAnywhere 免费额度内运行。
 
 - GitHub 仓库：<https://github.com/UwithCf/booking-system>
 - Gitee 仓库：<https://gitee.com/shi-yuanxiang/booking-system>
+- **在线演示：<https://UwithCf.pythonanywhere.com>**（免费额度部署，
+  学生端可直接注册体验；管理员账号不公开，需要看后台请自建）
 
 ## 界面
 
@@ -201,6 +203,11 @@ SQLite 3.49.1 / Flask 3.1.3，Flask 开发服务器（`threaded=True`）。每�
 见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。推荐 PythonAnywhere 免费版（WSGI + 持久磁盘）。
 Render 免费实例不需要绑卡，但它的磁盘是临时的，SQLite 文件活不过一次重启，
 所以本项目用不了；Serverless 平台同理。一句话判据：**下次重启后数据还要不要**。
+
+**已验证上线**：<https://UwithCf.pythonanywhere.com>，2026-12-10 在真实免费号
+上从零跑通，Python 3.13.1 + Flask 3.1.3，Let's Encrypt 自动续期。
+部署完跑 `python tools/pa_check.py --base https://你的域名` 做 26 项端到端自检
+（探活、房间、中文编码往返、注册登录、预约、重复预约被拒、取消、越权、安全头）。
 
 接口参考（每个端点的请求字段、返回结构、错误码和**为什么这么设计**）见
 [`docs/API.md`](docs/API.md)。
