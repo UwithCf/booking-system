@@ -122,9 +122,20 @@ def init_db(db_path: str | Path) -> list[str]:
         # 不会在两条 worker 之间因为「先查列不存在、再 ALTER」撞出
         # duplicate column。
         with transaction(conn):
+            deferred: list[str] = []
             for statement in _schema_statements():
-                conn.execute(statement)
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    # schema.sql 描述的是最新结构，可能包含建立在增量迁移
+                    # 新增列上的索引。旧库此时还没补列，建索引会报
+                    # `no such column`（例如 1.0.x 的 login_attempt 没有
+                    # ip 列）。先记下，等迁移补齐列后再重放；若仍失败会在
+                    # 这里原样抛出并回滚整个事务。
+                    deferred.append(statement)
             applied = migrations.apply(conn)
+            for statement in deferred:
+                conn.execute(statement)
         # 数据迁移要算管理员密码 hash，放到写事务外，避免持锁做 CPU 密集
         # 工作；UPDATE 本身幂等，并发执行也只改同一批行。
         auth_svc.flag_legacy_default_admins(conn)

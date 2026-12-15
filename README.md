@@ -218,9 +218,9 @@ SQLite 3.49.1 / Flask 3.1.3，Flask 开发服务器（`threaded=True`）。每�
 
 **已验证上线**：<https://UwithCf.pythonanywhere.com>，2026-12-10 在真实免费号
 上从零跑通（当时实测 Python 3.13.1 + Flask 3.1.3，Let's Encrypt 自动续期）。
-复核日期 2026-12-15：线上 `/health` 当时仍返回 **1.0.0**，当前仓库已是 **1.1.0**；
-仓库更新后需在平台 pull 并 Reload 才会生效，部署版本以 `/health` 实际返回为准。
-部署完跑 `python tools/pa_check.py --base https://你的域名` 做 26 项端到端自检
+复核日期 2026-12-15：线上 `/health` 已返回 **1.1.1**（修复旧库 `login_attempt`
+缺 `ip` 列时的启动崩溃），仓库版本同步为 1.1.1；部署版本仍以 `/health` 实际返回为准。
+部署完跑 `python tools/pa_check.py --base https://你的域名` 做 27 项端到端自检
 （探活、房间、中文编码往返、注册登录、预约、重复预约被拒、取消、越权、安全头）。
 
 接口参考（每个端点的请求字段、返回结构、错误码和**为什么这么设计**）见

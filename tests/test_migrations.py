@@ -167,6 +167,62 @@ def test_old_database_is_upgraded(tmp_path):
         conn.close()
 
 
+def test_old_login_attempt_without_ip_column_is_upgraded(tmp_path):
+    """线上 1.0.x 的 login_attempt 没有 ip 列，schema 里的新索引不能先跑。
+
+    复现生产故障：旧表只有 student_no/at，`schema.sql` 在用户版本 3 的
+    库上直接执行 `CREATE INDEX ... idx_login_attempt_ip` 会报
+    `sqlite3.OperationalError: no such column: ip`，导致应用启动 500。
+    必须等到 v5 迁移补出 ip 列后再建索引。
+    """
+    path = str(tmp_path / "old_v3.sqlite3")
+    raw = sqlite3.connect(path)
+    try:
+        raw.executescript(_old_schema_sql())
+        raw.execute('ALTER TABLE "user" ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0')
+        raw.execute(
+            "CREATE TABLE login_attempt ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "student_no TEXT NOT NULL,"
+            "at TEXT NOT NULL)"
+        )
+        raw.execute("CREATE INDEX idx_login_attempt ON login_attempt (student_no, at)")
+        raw.execute("PRAGMA user_version = 3")
+        raw.execute(
+            "INSERT INTO login_attempt (student_no, at) VALUES (?, ?)",
+            ("2023001", "2026-12-15T10:00:00"),
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    applied = init_db(path)
+    assert applied[0].startswith("v4 "), applied
+    assert "must_change_password" in applied[0]
+    assert len(applied) == 2, applied
+    assert applied[1].startswith("v5 "), applied
+    assert "ip" in applied[1]
+
+    conn = connect(path)
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(login_attempt)").fetchall()}
+        assert "ip" in columns
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert "idx_login_attempt_ip" in indexes
+        assert "idx_login_attempt" in indexes
+        row = conn.execute("SELECT student_no, ip FROM login_attempt").fetchone()
+        assert row["student_no"] == "2023001"
+        assert row["ip"] is None
+        assert migrations_module.current_version(conn) == migrations_module.LATEST_VERSION
+    finally:
+        conn.close()
+
+
 def test_migrations_are_idempotent(tmp_path):
     """重复跑不报错、不重复改结构。
 

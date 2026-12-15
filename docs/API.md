@@ -422,7 +422,7 @@ UPDATE slot SET booked_count = booked_count + 1
 活着但用不了」。
 
 ```json
-{"ok": true, "service": "booking", "version": "1.1.0", "database": "ok",
+{"ok": true, "service": "booking", "version": "1.1.1", "database": "ok",
  "server_time": "2026-12-15 22:00:00", "timezone": "UTC+08:00"}
 ```
 
