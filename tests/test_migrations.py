@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 
 import pytest
 
@@ -259,7 +260,8 @@ def test_failed_migration_does_not_bump_version(tmp_path, monkeypatch):
     """迁移抛异常时版本号不能前进。
 
     否则下次启动会认为「这一步做完了」直接跳过，库就永久停在半成品
-    状态 —— 而且没有任何报错，只在访问某个字段时 500。
+    状态 —— 而且没有任何报错，只在访问某个字段时 500。整批迁移在同一个
+    事务里，前面成功的 v1 也要一起回滚。
     """
     path = str(tmp_path / "boom.sqlite3")
     _make_old_db(path)
@@ -277,9 +279,10 @@ def test_failed_migration_does_not_bump_version(tmp_path, monkeypatch):
     try:
         with pytest.raises(RuntimeError, match="模拟迁移中途失败"):
             migrations_module.apply(conn)
-        # 第一条的版本号已经写进库（它在自己的循环回合里完成了），
-        # 但失败的那条绝不能记账 —— 否则下次启动会跳过它。
-        assert migrations_module.current_version(conn) == 1
+        # 整批回滚：版本号留在原处，半成品列也不该留下
+        assert migrations_module.current_version(conn) == 0
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("user")').fetchall()}
+        assert "token_version" not in columns
     finally:
         conn.close()
 
@@ -301,5 +304,41 @@ def test_indexes_exist_after_upgrade(tmp_path):
         assert "idx_booking_day_status" in names
         assert "idx_login_attempt" in names
         assert "idx_login_attempt_ip" in names
+    finally:
+        conn.close()
+
+
+def test_concurrent_init_db_is_serialized(tmp_path):
+    """多个 worker 同时启动时，schema + 迁移必须串行，不能撞出重复列。"""
+    path = str(tmp_path / "race.sqlite3")
+    _make_old_db(path)
+    # 先切一次 WAL，避免 connect() 内设置 journal_mode 时互相抢锁干扰断言
+    warm = connect(path)
+    warm.close()
+
+    barrier = threading.Barrier(2)
+    results: list[list[str]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            results.append(init_db(path))
+        except BaseException as exc:  # 线程里要收集所有失败，交回主线程断言
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == [], errors
+    assert len(results) == 2
+    conn = connect(path)
+    try:
+        assert migrations_module.current_version(conn) == migrations_module.LATEST_VERSION
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("user")').fetchall()}
+        assert {"token_version", "must_change_password"} <= columns
     finally:
         conn.close()

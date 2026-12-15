@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
 from datetime import datetime, timedelta
 
 import pytest
@@ -16,7 +18,7 @@ from app import create_app
 from app.api.routes import _client_ip
 from app.db import connect, init_db
 from app.services import auth as auth_svc
-from app.services.auth import MAX_FAILED_ATTEMPTS_PER_IP, AuthError
+from app.services.auth import MAX_FAILED_ATTEMPTS, MAX_FAILED_ATTEMPTS_PER_IP, AuthError
 
 
 def _register(client, student_no: str, password: str = "password123"):
@@ -42,6 +44,7 @@ def test_secret_key_from_environment(monkeypatch):
 def test_empty_environment_secret_is_treated_as_missing(monkeypatch):
     """空字符串不能当成有效密钥（部署模板里留空是常见错误）。"""
     monkeypatch.setenv("BOOKING_SECRET", "")
+    monkeypatch.delenv("FLASK_ENV", raising=False)
     with pytest.raises(RuntimeError, match="BOOKING_SECRET"):
         create_app({"AUTO_INIT_DB": False})
 
@@ -294,13 +297,213 @@ def test_client_ip_trusts_forwarded_header_only_when_opted_in(app, monkeypatch):
         headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8"},
         environ_base={"REMOTE_ADDR": "10.0.0.1"},
     ):
-        assert _client_ip() == "1.2.3.4"
+        # 追加式代理把真实对端放在最右端；最左侧可被客户端伪造。
+        assert _client_ip() == "5.6.7.8"
 
 
 def test_client_ip_falls_back_when_forwarded_header_empty(app, monkeypatch):
     monkeypatch.setenv("BOOKING_TRUST_X_FORWARDED_FOR", "1")
     with app.test_request_context(
-        headers={"X-Forwarded-For": "  , 5.6.7.8"},
+        headers={"X-Forwarded-For": "1.2.3.4,  "},
         environ_base={"REMOTE_ADDR": "10.0.0.1"},
     ):
         assert _client_ip() == "10.0.0.1"
+
+
+# ---------------------------------------------------------------------------
+# 审计修复回归：输入类型 / 抢占 admin / 改密节流 / 并发登录 / cookie Secure
+# ---------------------------------------------------------------------------
+
+
+def test_register_cannot_squat_admin_student_no(client, conn):
+    """公开注册不能抢走 seed 固定使用的 admin 学号。"""
+    resp = client.post(
+        "/api/register",
+        json={"student_no": "admin", "name": "抢注", "password": "password123"},
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "student_no_taken"
+    # 大小写变体同样保留
+    resp = client.post(
+        "/api/register",
+        json={"student_no": "Admin", "name": "抢注", "password": "password123"},
+    )
+    assert resp.status_code == 409
+    # 管理员角色的 admin 仍然可以创建（seed 走服务层）
+    admin = auth_svc.register(conn, "admin", "管理员", "password123", role="admin")
+    assert admin.role == "admin"
+
+
+def test_non_object_json_body_returns_4xx_not_500(client):
+    """JSON 数组/数字不能让接口抛 AttributeError 变 500。"""
+    resp = client.post("/api/login", json=[1, 2])
+    assert resp.status_code == 401
+    assert resp.get_json()["code"] == "bad_credentials"
+    resp = client.post("/api/register", json=["not", "an", "object"])
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_student_no"
+
+
+def test_non_string_auth_fields_return_4xx_not_500(client):
+    """数字/数组类型的字段按空字符串处理，走字段校验而不是 500。"""
+    resp = client.post("/api/login", json={"student_no": 123, "password": 456})
+    assert resp.status_code == 401
+    assert resp.get_json()["code"] == "bad_credentials"
+
+    resp = client.post(
+        "/api/register",
+        json={"student_no": 123, "name": 456, "password": 789},
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_student_no"
+
+    resp = client.post(
+        "/api/register",
+        json={"student_no": "2021400", "name": 456, "password": "password123"},
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "bad_name"
+
+    resp = client.post(
+        "/api/register",
+        json={"student_no": "2021401", "name": "正常", "password": 12345678},
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "weak_password"
+
+
+def test_change_password_non_string_fields_return_400(client):
+    _register(client, "2021402")
+    resp = client.post("/api/password", json={"old_password": 123, "new_password": 456})
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "old_password_wrong"
+
+
+def test_change_password_throttled_after_repeated_wrong_old(client, conn):
+    """拿到会话后也不能无限次试原密码。"""
+    _register(client, "2021300")
+    for _ in range(MAX_FAILED_ATTEMPTS - 1):
+        resp = client.post(
+            "/api/password",
+            json={"old_password": "wrongpass", "new_password": "newpassword456"},
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["code"] == "old_password_wrong"
+    fifth = client.post(
+        "/api/password",
+        json={"old_password": "wrongpass", "new_password": "newpassword456"},
+    )
+    assert fifth.status_code == 429
+    assert fifth.get_json()["code"] == "too_many_attempts"
+    locked = client.post(
+        "/api/password",
+        json={"old_password": "password123", "new_password": "newpassword456"},
+    )
+    assert locked.status_code == 429
+    assert locked.get_json()["code"] == "too_many_attempts"
+
+
+def test_change_password_rejects_concurrent_update(tmp_path, monkeypatch):
+    """读-校验-写之间被另一个请求抢先改密时，不能覆盖 token_version。"""
+    path = str(tmp_path / "race.sqlite3")
+    init_db(path)
+    conn = connect(path)
+    try:
+        user = auth_svc.register(conn, "2021301", "张三", "password123")
+        real_hash = auth_svc.generate_password_hash
+        raced = False
+
+        def racing_hash(password: str) -> str:
+            nonlocal raced
+            if not raced:
+                raced = True
+                other = sqlite3.connect(path)
+                try:
+                    other.execute(
+                        'UPDATE "user" SET password_hash = ?, '
+                        "token_version = token_version + 1 WHERE id = ?",
+                        (real_hash("concurrent-pass"), user.id),
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+            return real_hash(password)
+
+        monkeypatch.setattr(auth_svc, "generate_password_hash", racing_hash)
+        with pytest.raises(AuthError) as exc:
+            auth_svc.change_password(conn, user.id, "password123", "newpassword456")
+        assert exc.value.code == "old_password_wrong"
+        row = conn.execute('SELECT token_version FROM "user" WHERE id = ?', (user.id,)).fetchone()
+        assert row["token_version"] == 1
+    finally:
+        conn.close()
+
+
+def test_concurrent_wrong_logins_cannot_exceed_threshold(tmp_path):
+    """并发打同一个学号时，阈值必须仍然封顶在 MAX_FAILED_ATTEMPTS。"""
+    path = str(tmp_path / "attempts.sqlite3")
+    init_db(path)
+    setup = connect(path)
+    try:
+        auth_svc.register(setup, "2021302", "李四", "password123")
+    finally:
+        setup.close()
+
+    barrier = threading.Barrier(8)
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        conn = connect(path)
+        try:
+            barrier.wait()
+            auth_svc.authenticate(conn, "2021302", "wrongpass")
+        except AuthError as exc:
+            errors.append(exc)
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(errors) == 8
+    assert any(exc.code == "too_many_attempts" for exc in errors)
+    check = connect(path)
+    try:
+        count = check.execute(
+            "SELECT COUNT(*) FROM login_attempt WHERE student_no = ?", ("2021302",)
+        ).fetchone()[0]
+        assert count == MAX_FAILED_ATTEMPTS
+    finally:
+        check.close()
+
+
+def _clear_cookie_env(monkeypatch):
+    monkeypatch.delenv("BOOKING_COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("FLASK_ENV", raising=False)
+    monkeypatch.setenv("BOOKING_SECRET", "cookie-test-secret")
+
+
+def test_cookie_secure_defaults_on_in_production(monkeypatch):
+    _clear_cookie_env(monkeypatch)
+    app = create_app({"AUTO_INIT_DB": False})
+    assert app.config["SESSION_COOKIE_SECURE"] is True
+
+
+def test_cookie_secure_defaults_off_in_testing(monkeypatch):
+    _clear_cookie_env(monkeypatch)
+    app = create_app({"TESTING": True, "AUTO_INIT_DB": False})
+    assert app.config["SESSION_COOKIE_SECURE"] is False
+
+
+def test_cookie_secure_env_and_explicit_config_override(monkeypatch):
+    _clear_cookie_env(monkeypatch)
+    monkeypatch.setenv("BOOKING_COOKIE_SECURE", "0")
+    app = create_app({"AUTO_INIT_DB": False})
+    assert app.config["SESSION_COOKIE_SECURE"] is False
+
+    monkeypatch.setenv("BOOKING_COOKIE_SECURE", "0")
+    app = create_app({"TESTING": True, "SESSION_COOKIE_SECURE": True, "AUTO_INIT_DB": False})
+    assert app.config["SESSION_COOKIE_SECURE"] is True

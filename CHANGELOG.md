@@ -5,6 +5,76 @@
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-15
+
+发布后深度审计的收口版本：补齐数据一致性、认证边界、前端状态隔离、部署脚本与测试/CI 问题。
+
+### 数据层与并发
+
+- **建表与迁移不再各管各的**：`init_db()` 把 `schema.sql` 与 `migrations.apply()` 放进同一个
+  `BEGIN IMMEDIATE` 事务，迁移失败整批回滚（不再停在半迁移状态）；`m002` 去掉会隐式
+  COMMIT 的 `executescript`。多 worker 同时启动时后到者会排队并重新读取 `user_version`，
+  不会撞出 `duplicate column`；新增真实多线程并发初始化测试。
+- **迁移模型**：`migrations.apply` 在已有事务中直接复用外层事务，否则自开事务；版本号与结构
+  变更一起提交。
+
+### 安全与认证
+
+- **管理员学号不可被普通注册抢占**：注册改为按 `student_no` 查重并禁止保留角色冲突；
+  服务层仍允许管理员创建。
+- **改密并发**：`change_password` 用条件 UPDATE 同时校验旧密码/token_version，两个并发
+  改密请求只有一个成功；失败的那次会拿到 `old_password_wrong` 且不推进 `token_version`。
+  旧密码错误同样计入节流，连续错误 5 次返回 429。
+- **登录失败节流**：并发错误登录的 `login_attempt` 记录数封顶（不再无界增长），
+  多线程同时尝试不会把表写爆。
+- **可信代理头**：`X-Forwarded-For` 只采信最右侧可信跳；空/异常值回退到连接地址，
+  避免伪造头绕过 IP 维度限流。
+- **生产 Cookie 默认 Secure**：非开发/测试环境默认 `SESSION_COOKIE_SECURE=True`，
+  `BOOKING_COOKIE_SECURE=0` 可显式关闭；避免漏配环境变量导致登录态走明文 HTTP。
+- **输入校验**：非 JSON 对象、数字字段传字符串等异常类型统一返回 4xx，不再触发 500。
+- **seed 失败退出码**：管理员创建失败（弱密码/学号被占用等）返回非零并打印原因，
+  干净部署脚本能立刻发现；新增失败分支测试。
+
+### 前端
+
+- **退出/切号数据隔离**：清理 `state`、预约/房间/管理列表与查询表单，递增会话代次并丢弃
+  旧会话在途响应；新数据加载前显示占位，不再短暂或持续泄露上一个账号的预约码与信息。
+- **CSV 导出**：改用 `fetch` + blob 下载，会话失效时走统一提示与登录页，不再把浏览器
+  导航到裸 JSON 401；导出期间禁用按钮并恢复焦点。
+- **后台停用日日期保留**：重渲染不再把手动选择的日期改回默认值；仅在首次或主日期切换
+  且用户未手选时同步。
+- **可访问性**：toast 增加 `role=status/alert` 与 `aria-live`；tab 补齐
+  `tablist/tab/tabpanel`、`aria-selected` 与键盘导航；列表重建后恢复焦点；
+  注册/改密密码框补 `minlength="8"`。
+- **移动端**：顶部栏与用户信息允许换行/断词，320–375px 无横向溢出。
+- **查询竞态**：管理端查询与刷新使用递增序号，旧响应/旧错误不再覆盖新结果。
+
+### 部署、工具与测试
+
+- **`tools/pa_check.py`**：移除“4 个房间 + A101”硬编码；`force_https` 改为真实请求
+  `http://` 并断言 301/302 与跳转目标；自检账号基于地址稳定生成、先登录复用已有账号，
+  不再每次新增随机用户；新增 `--read-only`。`docs/DEPLOY.md` 删除不实的 302 已验证表述，
+  说明依赖 PythonAnywhere 平台的 Force HTTPS。
+- **定时任务**：`scripts/release_expired.py` 支持 `--db`（优先级 `--db` > `BOOKING_DB` >
+  默认路径），启动前校验库文件存在且含必要表，拒绝在空库/错库上自动建库；文档命令显式传库路径。
+- **变异测试**：`tools/mutation_check.py` 改为在临时副本里注入缺陷并执行，校验副本一致性、
+  清理临时目录，不再原地覆写受版本控制源码。
+- **压测批次号**：`tools/load_test.py` 的 `run_id` 精确到毫秒并混合 pid/随机/计数，
+  保证跨进程唯一；注册遇 409 自动换批次重试。
+- **CI 与依赖**：`requirements-dev.txt` 补 `pytest-cov` 与 `websockets`；CI 测试步骤启用
+  分支覆盖率并 `--cov-fail-under=100`。`run.py` 把 `FLASK_ENV` 默认值移入 `main()`，
+  `import run` 不再污染进程环境；测试用 autouse fixture 隔离 `FLASK_ENV`/`BOOKING_*`。
+- **测试质量**：消除两个依赖整点时刻的偶发失败测试；并发测试改为精确断言成功/冲突数量
+  与错误码，禁止 5xx；README 不再写死测试数量与易漂移行号；API 文档补
+  `must_change_password` 与 `limits` 字段。
+
+### 验证
+
+- `python -m pytest tests/ -q --cov=app --cov-branch --cov-fail-under=100`：
+  **218 passed**，应用语句 1001/1001、分支 260/260，覆盖率 100%。
+- `python tools/e2e_check.py`：**88 passed, 0 failed**。
+- `python -m ruff check .`、`python -m ruff format --check .` 通过。
+
 ## [1.0.1] - 2026-12-15
 
 ### 安全加固（P0）

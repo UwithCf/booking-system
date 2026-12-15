@@ -602,13 +602,23 @@ def test_check_in_other_users_booking_is_not_found(app, conn, room):
     assert excinfo.value.code == "not_found"
 
 
-def test_checkin_endpoint_persists_and_is_idempotent(app, conn, room):
+def test_checkin_endpoint_persists_and_is_idempotent(app, conn, room, monkeypatch):
     """走真 HTTP 路径：端点返回预约码，第二次调用 409。
 
-    时间窗用「把预约挪到当前小时 + 宽限期放宽到 60 分钟」来消除对
-    测试运行时刻的依赖 —— 否则这个用例每天有半小时会莫名其妙失败。
+    用固定的「当前时间」注入签到服务，消除对运行时刻的依赖：以前把预约
+    挪到 now.hour，跨整点时 hold_minutes=60 的窗口会突然失效。
     """
     from datetime import datetime
+
+    from app.services import booking as booking_svc
+
+    fixed_now = datetime(2026, 3, 15, 9, 30)
+    real_check_in = booking_svc.check_in
+
+    def check_in_at_fixed_time(db, user_id, booking_id, **kwargs):
+        return real_check_in(db, user_id, booking_id, now=fixed_now)
+
+    monkeypatch.setattr(booking_svc, "check_in", check_in_at_fixed_time)
 
     c = app.test_client()
     register_user(c, "2021308")
@@ -616,12 +626,11 @@ def test_checkin_endpoint_persists_and_is_idempotent(app, conn, room):
     admin.post("/api/admin/settings", json={"hold_minutes": 60})
 
     created = _book(c, room, _future(), 9)
-    now = datetime.now()
-    # 时段起点落在当前整点：起点已过、且距起点不足 60 分钟 → 必在窗口内
+    # 时段起点固定在 09:00，签到时刻固定在 09:30：必在 60 分钟宽限期内
     with conn:
         conn.execute(
             "UPDATE booking SET day = ?, period = ? WHERE id = ?",
-            (now.date().isoformat(), now.hour, created["id"]),
+            (fixed_now.date().isoformat(), fixed_now.hour, created["id"]),
         )
 
     first = c.post(f"/api/bookings/{created['id']}/checkin")
@@ -754,27 +763,21 @@ def test_complete_finished_leaves_unchecked_booking_alone(app, conn, room):
 def test_complete_finished_before_slot_end_does_nothing(app, conn, room):
     """时段还没结束就不能收尾，否则人还在里面座位就没了。
 
-    时段取「当前这个整点」：起点已过、终点还没到，正好落在
-    「已开始但未结束」的窗口里，与运行时刻无关。
+    时段起点和观测时刻都固定，不再依赖运行时刻。
     """
     from datetime import datetime
 
     from app.services import booking as booking_svc
 
-    now = datetime.now()
-    today = now.date()
-    period = now.hour
-
+    start = datetime(2026, 3, 15, 9, 0)
     with conn:
-        _finished_booking(conn, room, today.isoformat(), period, _any_user(app, conn))
+        _finished_booking(conn, room, start.date().isoformat(), start.hour, _any_user(app, conn))
 
-    # 时段结束于 period+1 点整，现在还没到
-    assert booking_svc.complete_finished(conn) == 0
+    # 时段结束于 10:00，09:30 还没到
+    assert booking_svc.complete_finished(conn, now=start + timedelta(minutes=30)) == 0
 
     # 推到结束之后一秒，立刻该收尾
-    after = datetime.combine(today, time(period, 0)) + timedelta(
-        minutes=booking_svc.SLOT_MINUTES, seconds=1
-    )
+    after = start + timedelta(minutes=booking_svc.SLOT_MINUTES, seconds=1)
     assert booking_svc.complete_finished(conn, now=after) == 1
 
 

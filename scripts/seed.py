@@ -67,6 +67,7 @@ def main() -> int:
         print("  库结构已是最新，无需升级")
 
     conn = connect(db_path)
+    failed = False
     try:
         added = 0
         with conn:
@@ -106,9 +107,11 @@ def main() -> int:
                     print("  [注意] 该密码不再出现在文档里；首次登录会强制要求修改")
                 except AuthError as exc:
                     print(f"创建管理员失败: {exc.message}")
+                    print("  [错误] 未创建管理员：请先处理占用学号 admin 的账号后重新运行")
+                    failed = True
     finally:
         conn.close()
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

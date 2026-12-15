@@ -118,18 +118,18 @@ python run.py                    # http://127.0.0.1:5000
 python -m pytest                  # 单元 + 并发测试（不要写死数量，用真实输出为准）
 python -m ruff check app tests scripts tools run.py   # 静态检查，CI 也跑这个
 python -m ruff format --check .   # 格式检查（CI 也跑）
-python -m pytest --cov=app --cov-branch --cov-report=term-missing   # 覆盖率（带分支）
+python -m pytest --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=100   # 覆盖率（带分支）
 python tools/e2e_check.py         # 端到端：自带服务器和临时库，可反复运行
 python tools/mutation_check.py    # 变异测试：验证并发测试真的能抓到缺陷
 python tools/load_test.py         # 真实 HTTP 压测（需先启动服务器）
 ```
 
-应用代码（`app/`）当前行覆盖率 **100%**、分支覆盖率 **100%**
-（`960 stmts / 0 miss / 244 branch / 0 partial`）。
+应用代码（`app/`）的语句覆盖率和分支覆盖率必须保持 **100%**；CI 的覆盖率
+步骤带 `--cov-fail-under=100`，低于 100% 会直接失败。
 
 其中 `app/wsgi.py` 曾经是唯一长期 0% 的文件——它只在 PythonAnywhere 加载
 WSGI 应用时才会执行，本地跑测试从不经过它。这恰恰是最该测的地方：本地
-153 个测试全绿、上线后 WSGI 那一行 import 炸了，整个站就是 502。所以要
+全套测试全绿、上线后 WSGI 那一行 import 炸了，整个站就是 502。所以要
 怎么测它，本身就是个问题：
 
 - 不能只用 `assert application is not None`，那连「应用根本起不来」都测不出；
@@ -196,8 +196,8 @@ SQLite 3.49.1 / Flask 3.1.3，Flask 开发服务器（`threaded=True`）。每�
 或者把抢号做成异步队列——对一个校园预约系统来说都是过度设计。
 
 **2. 登录/注册的 ~100ms 是 scrypt 的固有成本，且是安全属性不是性能问题。**
-`auth.py:159` 的 `generate_password_hash()` 用 scrypt，被设计成故意慢。关键在
-它**算在事务外**（`auth.py:154` 有注释）：如果放在 `BEGIN IMMEDIATE` 之后算，
+`app/services/auth.py` 的 `generate_password_hash()` 用 scrypt，被设计成故意慢。关键在
+它**算在事务外**（`register()` / `change_password()` 里都有注释）：如果放在 `BEGIN IMMEDIATE` 之后算，
 就会在持有写锁的情况下做 100ms 的 CPU 密集工作，把唯一的写锁串行占满——这是
 压测时抓到的真实缺陷，30 个并发注册会累积成十几秒等待然后全部
 `database is locked`。挪到事务外之后，这 100ms 变成纯并行成本，不再阻塞别人。

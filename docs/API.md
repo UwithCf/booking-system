@@ -118,7 +118,8 @@
 ### `user` 对象
 
 ```json
-{"id": 1, "student_no": "20250001", "name": "张三", "role": "student", "is_admin": false}
+{"id": 1, "student_no": "20250001", "name": "张三", "role": "student",
+ "is_admin": false, "must_change_password": false}
 ```
 
 ---
@@ -306,12 +307,20 @@ UPDATE slot SET booked_count = booked_count + 1
 ### `GET /api/admin/settings`
 
 ```json
-{"max_advance_days": 7, "hold_minutes": 30}
+{
+  "max_advance_days": 7,
+  "hold_minutes": 30,
+  "limits": {
+    "max_advance_days": {"min": 1, "max": 30},
+    "hold_minutes": {"min": 5, "max": 240}
+  }
+}
 ```
 
 ### `POST /api/admin/settings`
 
-只传要改的键即可，返回改完的完整设置。
+请求示例（只传要改的键即可）；返回改完的完整设置，结构同
+`GET /api/admin/settings`（含 `limits`）。
 
 ```json
 {"max_advance_days": 14, "hold_minutes": 60}
@@ -352,7 +361,9 @@ UPDATE slot SET booked_count = booked_count + 1
 ```json
 {"active_bookings": 12, "total_bookings": 340, "completed_bookings": 180,
  "released_bookings": 49, "users": 210, "rooms": 8,
- "settings": {"max_advance_days": 7, "hold_minutes": 30}}
+ "settings": {"max_advance_days": 7, "hold_minutes": 30,
+              "limits": {"max_advance_days": {"min": 1, "max": 30},
+                         "hold_minutes": {"min": 5, "max": 240}}}}
 ```
 
 口径写清楚了才好解释：`active_bookings` 只算 `confirmed`，把已完成和已

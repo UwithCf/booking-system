@@ -12,6 +12,7 @@ test_client 连接。并且用**优先制造竞态**的方式：让所有线程�
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
@@ -28,40 +29,48 @@ def test_no_oversell_capacity_1(app, room):
     """容量 1 的房间，20 个用户并发抢，只能成功 1 个。"""
     day = _future_day()
 
-    def attempt(i: int) -> int:
+    def attempt(i: int) -> tuple[int, str | None]:
         client = app.test_client()
         register_user(client, f"user{i:04d}", f"用户{i}")
         resp = client.post(
             "/api/bookings",
             json={"room_id": room, "day": day, "period": 10},
         )
-        return resp.status_code
+        body = resp.get_json() or {}
+        return resp.status_code, body.get("code")
 
     with ThreadPoolExecutor(max_workers=20) as pool:
-        statuses = list(pool.map(attempt, range(20)))
+        results = list(pool.map(attempt, range(20)))
 
-    succeeded = statuses.count(201)
-    assert succeeded == 1, f"超卖了！成功 {succeeded} 个，状态分布: {statuses}"
+    statuses = Counter(status for status, _ in results)
+    assert all(status < 500 for status, _ in results), f"出现 5xx: {results}"
+    assert statuses == {201: 1, 409: 19}, f"状态分布不对: {results}"
+    error_codes = Counter(code for status, code in results if status == 409)
+    assert error_codes == {"slot_full": 19}, f"错误码不对: {results}"
 
 
 def test_no_oversell_capacity_30(app, big_room):
     """容量 30 的房间，60 个用户并发抢，恰好成功 30 个。"""
     day = _future_day()
 
-    def attempt(i: int) -> int:
+    def attempt(i: int) -> tuple[int, str | None]:
         client = app.test_client()
         register_user(client, f"bulk{i:04d}", f"批量{i}")
         resp = client.post(
             "/api/bookings",
             json={"room_id": big_room, "day": day, "period": 14},
         )
-        return resp.status_code
+        body = resp.get_json() or {}
+        return resp.status_code, body.get("code")
 
     with ThreadPoolExecutor(max_workers=30) as pool:
-        statuses = list(pool.map(attempt, range(60)))
+        results = list(pool.map(attempt, range(60)))
 
-    succeeded = statuses.count(201)
-    assert succeeded == 30, f"应成功 30 个，实际 {succeeded} 个"
+    statuses = Counter(status for status, _ in results)
+    assert all(status < 500 for status, _ in results), f"出现 5xx: {results}"
+    assert statuses == {201: 30, 409: 30}, f"状态分布不对: {results}"
+    error_codes = Counter(code for status, code in results if status == 409)
+    assert error_codes == {"slot_full": 30}, f"错误码不对: {results}"
 
 
 def test_booked_count_matches_booking_rows(app, big_room):
@@ -73,8 +82,14 @@ def test_booked_count_matches_booking_rows(app, big_room):
         register_user(c, f"consist{i:04d}", f"一致{i}")
         clients.append(c)
 
-    for c in clients:
+    responses = [
         c.post("/api/bookings", json={"room_id": big_room, "day": day, "period": 16})
+        for c in clients
+    ]
+    statuses = Counter(resp.status_code for resp in responses)
+    assert statuses == {201: 10}, [
+        (resp.status_code, resp.get_json()) for resp in responses if resp.status_code != 201
+    ]
 
     conn = connect(app.config["DATABASE"])
     try:
@@ -127,24 +142,58 @@ def test_concurrent_cancel_and_book_keeps_count_consistent(app, room):
     """并发取消与预约交错时，计数仍与有效预约数一致。
 
     这是最容易出现「计数漂移」的场景：取消时减多了、预约时增加了却没有行。
+    状态码也必须逐个核对：只断言计数 >= 0 时，所有请求都失败也能通过。
     """
     day = _future_day()
-    client = app.test_client()
-    register_user(client, "mixuser1")
+    clients = [app.test_client() for _ in range(12)]
+    register_user(clients[0], "mixuser1")
+    for c in clients[1:]:
+        login = c.post(
+            "/api/login",
+            json={"student_no": "mixuser1", "password": "password123"},
+        )
+        assert login.status_code == 200, login.get_json()
 
-    created = client.post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
+    created = clients[0].post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
     assert created.status_code == 201
     booking_id = created.get_json()["data"]["id"]
 
-    def toggle(i: int) -> int:
+    def toggle(i: int) -> tuple[int, str | None]:
+        c = clients[i]
         if i % 2 == 0:
-            return client.delete(f"/api/bookings/{booking_id}").status_code
-        return client.post(
-            "/api/bookings", json={"room_id": room, "day": day, "period": 11}
-        ).status_code
+            resp = c.delete(f"/api/bookings/{booking_id}")
+        else:
+            resp = c.post("/api/bookings", json={"room_id": room, "day": day, "period": 11})
+        body = resp.get_json() or {}
+        return resp.status_code, body.get("code")
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(toggle, range(12)))
+        results = list(pool.map(toggle, range(12)))
+
+    deletes = results[0::2]
+    posts = results[1::2]
+    assert all(status < 500 for status, _ in results), f"出现 5xx: {results}"
+
+    status_counts = Counter(status for status, _ in results)
+    assert set(status_counts) <= {200, 201, 409}, f"出现意外状态: {results}"
+    assert status_counts[200] + status_counts[201] + status_counts[409] == 12, results
+    assert status_counts[200] + status_counts[201] >= 1, "所有请求都失败，测试失去意义"
+
+    # 取消请求都指向最初那条预约：它只能被成功取消一次，之后状态已是 cancelled
+    assert Counter(status for status, _ in deletes) == {200: 1, 409: 5}, f"取消失败: {deletes}"
+    assert Counter(code for status, code in deletes if status == 409) == {"not_cancellable": 5}, (
+        f"取消错误码不对: {deletes}"
+    )
+
+    # 原预约取消后，最多只有一个后续预约能成功；其余都是名额已满
+    post_statuses = Counter(status for status, _ in posts)
+    assert set(post_statuses) <= {201, 409}, f"预约出现意外状态: {posts}"
+    posts_ok = post_statuses.get(201, 0)
+    assert posts_ok in (0, 1), f"原预约取消后最多只能再约成功一次: {posts}"
+    assert post_statuses.get(409, 0) == 6 - posts_ok, f"预约状态分布不对: {posts}"
+    assert Counter(code for status, code in posts if status == 409) == {
+        "slot_full": 6 - posts_ok
+    }, f"预约错误码不对: {posts}"
 
     conn = connect(app.config["DATABASE"])
     try:
@@ -157,7 +206,7 @@ def test_concurrent_cancel_and_book_keeps_count_consistent(app, room):
             "AND period = 11 AND status = 'confirmed'",
             (room, day),
         ).fetchone()
-        assert slot["booked_count"] == rows["n"], (
+        assert slot["booked_count"] == rows["n"] == posts_ok, (
             f"计数漂移：slot.booked_count={slot['booked_count']} 但有效预约={rows['n']}"
         )
         assert slot["booked_count"] >= 0, "计数为负"

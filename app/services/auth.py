@@ -66,6 +66,11 @@ ATTEMPT_WINDOW_MINUTES = 15
 # 旧版本 seed 写死在文档和脚本里的默认口令。只用于升级时识别需要强制
 # 改密的老管理员，以及阻止用户把新密码又改回这个已知泄露的值。
 LEGACY_DEFAULT_PASSWORD = "admin12345"
+# 用户不存在时用来做一次等价哈希比对的固定假 hash。必须在模块加载时只算
+# 一次：若像旧代码那样每次 `generate_password_hash("dummy")` 现算再校验，
+# 「不存在用户」会做两次 scrypt（生成 + 校验），而「密码错误」只做一次，
+# 响应时间直接泄露学号是否存在。
+_DUMMY_HASH = generate_password_hash("campus-booking-dummy-password")
 
 
 class AuthError(Exception):
@@ -93,8 +98,18 @@ class User:
 _MIN_NO, _MAX_NO = 4, 12
 
 
+def _text(value: object) -> str:
+    """只接受字符串。JSON 里的数字/数组/对象一律当空字符串处理。
+
+    否则 `.strip()` / `len()` 会在类型上直接 AttributeError/TypeError，
+    未认证接口就能稳定打出 500。真正的规则校验仍由各字段自己的长度/格式
+    检查给出明确错误码。
+    """
+    return value if isinstance(value, str) else ""
+
+
 def _clean_student_no(student_no: str) -> str:
-    value = (student_no or "").strip()
+    value = _text(student_no).strip()
     if not (_MIN_NO <= len(value) <= _MAX_NO):
         raise AuthError("bad_student_no", f"学号长度应为 {_MIN_NO}-{_MAX_NO} 位")
     if not value.isalnum():
@@ -149,6 +164,53 @@ def _clear_failures(conn: sqlite3.Connection, student_no: str) -> None:
         conn.execute("DELETE FROM login_attempt WHERE student_no = ?", (student_no,))
 
 
+def _too_many_error(ip: bool = False) -> AuthError:
+    if ip:
+        return AuthError(
+            "too_many_attempts",
+            f"此 IP 密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
+        )
+    return AuthError(
+        "too_many_attempts",
+        f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
+    )
+
+
+def _reserve_attempt(
+    conn: sqlite3.Connection, student_no: str, now: datetime, ip: str | None
+) -> None:
+    """在慢哈希之前原子地「预占」一次尝试。
+
+    检查阈值与写入尝试记录必须在同一个 `BEGIN IMMEDIATE` 事务里完成，
+    否则并发请求会同时读到「还没超限」再各自去算 scrypt，最后一起记账，
+    把 5 次/20 次上限放大成任意次数。预占的行先当作一次失败；登录成功时
+    由 `_clear_failures` 连同该学号的历史记录一起清掉，正常用户无感。
+    """
+    with transaction(conn):
+        if _recent_failures(conn, student_no, now) >= MAX_FAILED_ATTEMPTS:
+            raise _too_many_error()
+        if ip and _recent_failures_by_ip(conn, ip, now) >= MAX_FAILED_ATTEMPTS_PER_IP:
+            raise _too_many_error(ip=True)
+        conn.execute(
+            "INSERT INTO login_attempt (student_no, ip, at) VALUES (?, ?, ?)",
+            (student_no, ip, _stamp(now)),
+        )
+
+
+def _failure_error(
+    conn: sqlite3.Connection,
+    student_no: str,
+    now: datetime,
+    *,
+    wrong_code: str = "bad_credentials",
+    wrong_message: str = "学号或密码错误",
+) -> AuthError:
+    """预占记录已经落库，这里只需按最新计数决定返回哪种错误。"""
+    if _recent_failures(conn, student_no, now) >= MAX_FAILED_ATTEMPTS:
+        return _too_many_error()
+    return AuthError(wrong_code, wrong_message)
+
+
 def purge_old_attempts(conn: sqlite3.Connection, *, now: datetime | None = None) -> int:
     """清掉窗口期之外的失败记录，返回删除行数。
 
@@ -177,14 +239,20 @@ def register(
     must_change_password: bool = False,
 ) -> User:
     student_no = _clean_student_no(student_no)
-    name = (name or "").strip()
+    name = _text(name).strip()
+    password = _text(password)
     if not (1 <= len(name) <= 20):
         raise AuthError("bad_name", "姓名长度应为 1-20 字")
-    if len(password or "") < 8:
+    if len(password) < 8:
         # 8 位是底线。更严格的做法是查弱密码表，但这里不引入字典文件。
         raise AuthError("weak_password", "密码至少 8 位")
     if role not in ("student", "admin"):
         raise AuthError("bad_role", "角色非法")
+    # 管理员学号是 seed 固定的 `admin`。公开注册必须不能把它抢走，
+    # 否则攻击者先注册成普通学生，seed 再建管理员时就会同名冲突，
+    # 实例初始化完却没有管理员可用。
+    if student_no.lower() == "admin" and role != "admin":
+        raise AuthError("student_no_taken", "该学号已被保留")
 
     # 关键：哈希计算必须在事务**外**完成。
     # scrypt 被设计成故意慢（约 100-300ms），如果在 BEGIN IMMEDIATE 之后
@@ -226,22 +294,12 @@ def authenticate(
     `ip` 是可选的来源 IP；提供时同时按 IP 维度计数。
     """
     now = now or _now()
-    cleaned = (student_no or "").strip()
+    cleaned = _text(student_no).strip()
+    password = _text(password)
 
-    # 先看失败次数。注意这里查的是「学号」而不是「用户」：即使学号不存在，
-    # 也会被计数，否则攻击者可以用一个不存在的学号无限试探密码复杂度判断
-    # 逻辑。别人拿你的学号把你锁 15 分钟的风险由 IP 维度兜住：他自己的 IP
-    # 先撞到 20 次上限，就没法继续拿不同学号来刷你的学号。
-    if _recent_failures(conn, cleaned, now) >= MAX_FAILED_ATTEMPTS:
-        raise AuthError(
-            "too_many_attempts",
-            f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
-        )
-    if ip and _recent_failures_by_ip(conn, ip, now) >= MAX_FAILED_ATTEMPTS_PER_IP:
-        raise AuthError(
-            "too_many_attempts",
-            f"此 IP 密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
-        )
+    # 先原子预占一次尝试（检查阈值 + 记录在同一写事务里），再算慢哈希。
+    # 注意计数字段是「学号」而不是用户：即使学号不存在也会被计数。
+    _reserve_attempt(conn, cleaned, now, ip)
 
     row = conn.execute(
         "SELECT id, student_no, name, role, password_hash, token_version, must_change_password "
@@ -249,25 +307,13 @@ def authenticate(
         (cleaned,),
     ).fetchone()
 
-    def _reject() -> AuthError:
-        # 只有「确实尝试了密码」才算失败并计数。注意不能在这里直接 return，
-        # 调用方要拿到异常对象统一抛。
-        _record_failure(conn, cleaned, now, ip)
-        remaining = MAX_FAILED_ATTEMPTS - _recent_failures(conn, cleaned, now)
-        if remaining <= 0:
-            return AuthError(
-                "too_many_attempts",
-                f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
-            )
-        return AuthError("bad_credentials", "学号或密码错误")
-
     if row is None:
         # 仍然做一次哈希比对，让「用户不存在」和「密码错误」耗时接近，
         # 减少通过响应时间枚举学号的可能。
-        check_password_hash(generate_password_hash("dummy"), password or "")
-        raise _reject()
-    if not check_password_hash(row["password_hash"], password or ""):
-        raise _reject()
+        check_password_hash(_DUMMY_HASH, password)
+        raise _failure_error(conn, cleaned, now)
+    if not check_password_hash(row["password_hash"], password):
+        raise _failure_error(conn, cleaned, now)
 
     # 登录成功清空该学号的失败记录：正常用户不该被自己以前的手滑连累。
     _clear_failures(conn, cleaned)
@@ -329,7 +375,12 @@ def flag_legacy_default_admins(conn: sqlite3.Connection) -> int:
 
 
 def change_password(
-    conn: sqlite3.Connection, user_id: int, old_password: str, new_password: str
+    conn: sqlite3.Connection,
+    user_id: int,
+    old_password: str,
+    new_password: str,
+    *,
+    ip: str | None = None,
 ) -> int:
     """改密码，返回新的 `token_version`。
 
@@ -337,18 +388,32 @@ def change_password(
     如果密码是被别人偷走的，光改掉却不失效旧会话，对方照样能一直用下去。
     改密的这台设备拿到返回值后应把新版本号写回自己的会话，从而保持登录。
     """
+    old_password = _text(old_password)
+    new_password = _text(new_password)
     row = conn.execute(
-        'SELECT password_hash, token_version FROM "user" WHERE id = ?', (user_id,)
+        'SELECT student_no, password_hash, token_version FROM "user" WHERE id = ?', (user_id,)
     ).fetchone()
     if row is None:
         raise AuthError("not_found", "用户不存在")
-    if not check_password_hash(row["password_hash"], old_password or ""):
+    now = _now()
+    # 原密码校验同样要节流：否则拿到一个已登录会话后，可以无限次试
+    # `old_password` 来爆破原密码并完成账号接管。
+    _reserve_attempt(conn, row["student_no"], now, ip)
+    if not check_password_hash(row["password_hash"], old_password):
         # 用 `old_password_wrong` 而不是 `bad_credentials`：带上这个错误码
         # 前端不会把它当成「登录失效」去跳登录页。用户明明已经登录着，
         # 只是原密码打错一个字就被踢下线，体验很差，也很容易被误报成 bug。
         # 401 只留给「未登录/会话过期」这种情况。
-        raise AuthError("old_password_wrong", "原密码错误")
-    if len(new_password or "") < 8:
+        raise _failure_error(
+            conn,
+            row["student_no"],
+            now,
+            wrong_code="old_password_wrong",
+            wrong_message="原密码错误",
+        )
+    # 原密码已确认，预占的失败记录和该学号的历史失败一起清掉。
+    _clear_failures(conn, row["student_no"])
+    if len(new_password) < 8:
         raise AuthError("weak_password", "新密码至少 8 位")
     if new_password == old_password:
         raise AuthError("weak_password", "新密码不能与原密码相同")
@@ -358,9 +423,14 @@ def change_password(
     new_hash = generate_password_hash(new_password)
     new_version = int(row["token_version"]) + 1
     with transaction(conn):
-        conn.execute(
+        cur = conn.execute(
             'UPDATE "user" SET password_hash = ?, token_version = ?, must_change_password = 0 '
-            "WHERE id = ?",
-            (new_hash, new_version, user_id),
+            "WHERE id = ? AND token_version = ? AND password_hash = ?",
+            (new_hash, new_version, user_id, row["token_version"], row["password_hash"]),
         )
+        if cur.rowcount == 0:
+            # 读-校验-写之间另一个请求已经抢先改过密码：不能把旧版本号
+            # 算出来的新版本号覆盖上去，否则 token_version 只 +1 两次冲突
+            # 合并成一次，旧会话仍然有效。
+            raise AuthError("old_password_wrong", "原密码已失效，请重新登录后再试")
     return new_version

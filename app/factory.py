@@ -26,7 +26,6 @@ def create_app(config: dict | None = None) -> Flask:
         # 会话 cookie 安全项。没有 HTTPS 时只能用 Lax，否则本地开发无法登录。
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=_env_flag("BOOKING_COOKIE_SECURE", default=False),
         # 允许前端跨源调试（生产留空即为同源，不下发任何 CORS 头）
         CORS_ORIGIN=os.environ.get("BOOKING_CORS", ""),
         # 所有接口的请求体都只有几十字节的 JSON。设一个上限，避免有人
@@ -35,6 +34,15 @@ def create_app(config: dict | None = None) -> Flask:
     )
     if config:
         app.config.update(config)
+
+    # 会话 cookie 是否只经 HTTPS 发送：生产默认开启，避免漏配
+    # BOOKING_COOKIE_SECURE 时登录态在明文 HTTP 上被截获。开发/测试默认
+    # 关闭，因为没有 HTTPS 的 http://127.0.0.1 上 Secure cookie 会直接
+    # 无法保存，本地开发会登录不上。运维环境变量或显式 config 优先。
+    if not (config and "SESSION_COOKIE_SECURE" in config):
+        app.config["SESSION_COOKIE_SECURE"] = _env_flag(
+            "BOOKING_COOKIE_SECURE", default=not _is_development(app)
+        )
 
     # 必须在注册蓝图之前定好密钥，否则首次访问 session 时才发现没配。
     app.config["SECRET_KEY"] = _resolve_secret_key(app)

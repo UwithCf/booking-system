@@ -16,10 +16,17 @@ const state = {
   page: 1,
   // 管理端查询的独立分页状态，和「我的预约」互不干扰。
   query: { page: 1, perPage: 20, total: 0, pages: 1, filters: {} },
+  // 会话代次：退出登录 / 切换账号时递增，用来丢弃上一个用户仍在途的响应。
+  sessionEpoch: 0,
+  // 「关闭时段」日期上一次自动填入的默认值，用来区分管理员手选的日期。
+  closeDayAuto: null,
 };
 
 const PAGE_SIZE = 20;
 const QUERY_PAGE_SIZE = 20;
+// 刷新 / 查询的请求序号：响应乱序返回时只接收最新一次请求的结果。
+let refreshSeq = 0;
+let querySeq = 0;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -44,9 +51,7 @@ async function api(method, path, body) {
     // 回到登录页，而不是让每个调用点各弹一次 toast。以前没有这条，
     // 被踢下线的人看到的是一连串「请先登录」，却还停在主界面点不动。
     if (payload?.code === 'login_required' && state.user) {
-      state.user = null;
-      boot();
-      toast('登录已失效，请重新登录', 'error');
+      handleSessionExpired();
       const err = new Error(msg);
       err.code = payload.code;
       throw err;
@@ -65,10 +70,72 @@ async function api(method, path, body) {
 
 function toast(message, kind = '') {
   const el = $('#toast');
-  el.textContent = message;
+  const isError = kind === 'error';
+  // 错误用 alert/assertive，其余用 status/polite；正文在下一拍写入，
+  // 同一句提示连续出现时屏幕阅读器也能重新播报。
+  el.setAttribute('role', isError ? 'alert' : 'status');
+  el.setAttribute('aria-live', isError ? 'assertive' : 'polite');
   el.className = 'toast show ' + kind;
   clearTimeout(toast._timer);
+  clearTimeout(toast._textTimer);
+  el.textContent = '';
+  toast._textTimer = setTimeout(() => { el.textContent = message; }, 20);
   toast._timer = setTimeout(() => { el.className = 'toast ' + kind; }, 2400);
+}
+
+// 会话失效（被踢下线 / cookie 过期）统一回到登录页，并清掉上一个账号的数据。
+function handleSessionExpired() {
+  state.user = null;
+  resetClientData();
+  boot();
+  toast('登录已失效，请重新登录', 'error');
+}
+
+// 退出或切换账号时清空所有用户相关状态与 DOM，避免上一个账号的姓名、
+// 学号、预约码在新数据加载完成前还留在页面上。
+function resetClientData() {
+  state.sessionEpoch += 1;
+  refreshSeq += 1;
+  querySeq += 1;
+  state.day = null;
+  state.rooms = [];
+  state.bookings = [];
+  state.totalBookings = 0;
+  state.pages = 1;
+  state.page = 1;
+  state.query = { page: 1, perPage: QUERY_PAGE_SIZE, total: 0, pages: 1, filters: {} };
+  state.closeDayAuto = null;
+
+  // 表单里可能暂存着上一个账号的输入，一并清掉。
+  for (const sel of ['#login-form', '#register-form', '#password-form',
+    '#room-form', '#close-form', '#settings-form', '#admin-query-form']) {
+    const form = $(sel);
+    if (form) form.reset();
+  }
+  for (const sel of ['#grid', '#my-bookings', '#admin-stats', '#admin-rooms',
+    '#query-table', '#query-pager', '#day-select', '#close-room']) {
+    const node = $(sel);
+    if (node) node.replaceChildren();
+  }
+  const summary = $('#query-summary');
+  if (summary) summary.textContent = '';
+  const queryRoom = $('#query-room');
+  if (queryRoom) {
+    queryRoom.replaceChildren();
+    const anyRoom = el('option', '', '全部房间');
+    anyRoom.value = '';
+    queryRoom.append(anyRoom);
+  }
+  const bookingStatus = $('#booking-status');
+  if (bookingStatus) bookingStatus.value = 'confirmed';
+
+  const toastEl = $('#toast');
+  if (toastEl) {
+    clearTimeout(toast._timer);
+    clearTimeout(toast._textTimer);
+    toastEl.textContent = '';
+    toastEl.className = 'toast';
+  }
 }
 
 // ---------------------------------------------------------------- 渲染
@@ -80,6 +147,37 @@ function el(tag, className, text) {
   return node;
 }
 
+// 渲染会 replaceChildren 重建 DOM：重建前记下焦点元素的 data-focus-key，
+// 重建后优先还原到同一个语义按钮，找不到（或已禁用）时退到容器内第一个可聚焦项。
+function captureFocusKey(container) {
+  const active = document.activeElement;
+  if (!active || active === document.body || !container.contains(active)) return null;
+  return active.getAttribute('data-focus-key') || '';
+}
+
+function restoreFocus(container, key, fallbackSelector) {
+  if (key === null || key === undefined) return;
+  let target = null;
+  if (key) {
+    const candidate = container.querySelector(`[data-focus-key="${key}"]`);
+    if (candidate && !candidate.disabled) target = candidate;
+  }
+  if (!target) {
+    target = container.querySelector(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), '
+      + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+  }
+  if (!target && fallbackSelector) target = $(fallbackSelector);
+  if (target && typeof target.focus === 'function') {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  }
+}
+
 function renderUser() {
   const box = $('#userbox');
   box.replaceChildren();
@@ -87,20 +185,29 @@ function renderUser() {
 
   box.append(el('span', '', `${state.user.name}（${state.user.student_no}）`));
   const logout = el('button', 'ghost', '退出');
+  logout.dataset.focusKey = 'logout';
   logout.addEventListener('click', async () => {
-    await api('POST', '/api/logout');
+    try {
+      await api('POST', '/api/logout');
+    } catch {
+      // 会话可能已经失效；无论服务端结果如何，本地都要退出并清掉上一个账号的数据。
+    }
     state.user = null;
+    resetClientData();
     boot();
+    toast('已退出登录', 'ok');
   });
   box.append(logout);
 }
 
 function renderGrid() {
   const grid = $('#grid');
+  const focusKey = captureFocusKey(grid);
   grid.replaceChildren();
 
   if (!state.rooms.length) {
     grid.append(el('div', 'empty', '暂无可用房间。管理员可在后台添加。'));
+    restoreFocus(grid, focusKey, '#refresh-btn');
     return;
   }
 
@@ -115,6 +222,7 @@ function renderGrid() {
     const slots = el('div', 'slots');
     for (const slot of room.slots) {
       const btn = el('button', 'slot');
+      btn.dataset.focusKey = `slot-${room.room_id}-${slot.period}`;
       btn.append(el('span', 'time', slot.label));
 
       let stateText;
@@ -147,10 +255,12 @@ function renderGrid() {
     row.append(slots);
     grid.append(row);
   }
+  restoreFocus(grid, focusKey, '#refresh-btn');
 }
 
 function renderBookings(payload) {
   const box = $('#my-bookings');
+  const focusKey = captureFocusKey(box);
   box.replaceChildren();
 
   if (!state.bookings.length) {
@@ -159,6 +269,7 @@ function renderBookings(payload) {
     const filtered = $('#booking-status').value !== '';
     box.append(el('div', 'empty',
       filtered ? '这个状态下没有预约记录。' : '还没有预约。'));
+    restoreFocus(box, focusKey, '#booking-status');
     return;
   }
 
@@ -181,10 +292,12 @@ function renderBookings(payload) {
       const actions = el('div', 'actions');
       if (!b.checked_in_at) {
         const checkin = el('button', '', '签到');
+        checkin.dataset.focusKey = `booking-checkin-${b.id}`;
         checkin.addEventListener('click', () => doCheckIn(b.id));
         actions.append(checkin);
       }
       const cancel = el('button', 'ghost', '取消');
+      cancel.dataset.focusKey = `booking-cancel-${b.id}`;
       cancel.addEventListener('click', () => doCancel(b.id));
       actions.append(cancel);
       item.append(actions);
@@ -196,10 +309,12 @@ function renderBookings(payload) {
   if (payload && payload.pages > 1) {
     const nav = el('div', 'pager');
     const prev = el('button', 'ghost', '上一页');
+    prev.dataset.focusKey = 'bookings-prev';
     prev.disabled = payload.page <= 1;
     prev.addEventListener('click', () => gotoPage(payload.page - 1));
 
     const next = el('button', 'ghost', '下一页');
+    next.dataset.focusKey = 'bookings-next';
     next.disabled = payload.page >= payload.pages;
     next.addEventListener('click', () => gotoPage(payload.page + 1));
 
@@ -208,6 +323,7 @@ function renderBookings(payload) {
     nav.append(next);
     box.append(nav);
   }
+  restoreFocus(box, focusKey, '#booking-status');
 }
 
 function gotoPage(page) {
@@ -262,7 +378,9 @@ async function doCheckIn(id) {
 // ---------------------------------------------------------------- 加载
 
 async function loadDays() {
+  const epoch = state.sessionEpoch;
   const days = await api('GET', '/api/days');
+  if (epoch !== state.sessionEpoch) return;
   const select = $('#day-select');
   select.replaceChildren();
   for (const d of days) {
@@ -275,6 +393,9 @@ async function loadDays() {
 }
 
 async function refresh() {
+  if (!state.user) return;
+  const epoch = state.sessionEpoch;
+  const seq = ++refreshSeq;
   const status = $('#booking-status').value;
   const qs = new URLSearchParams({
     page: String(state.page),
@@ -285,10 +406,20 @@ async function refresh() {
   if (status) qs.set('status', status);
   else qs.set('all', '1');
 
-  const [avail, bookings] = await Promise.all([
-    api('GET', `/api/availability?day=${encodeURIComponent(state.day)}`),
-    api('GET', `/api/bookings?${qs}`),
-  ]);
+  let avail;
+  let bookings;
+  try {
+    [avail, bookings] = await Promise.all([
+      api('GET', `/api/availability?day=${encodeURIComponent(state.day)}`),
+      api('GET', `/api/bookings?${qs}`),
+    ]);
+  } catch (err) {
+    // 已切账号/已退出，或已有更晚的刷新发出：丢弃这次失败，不打扰当前界面。
+    if (epoch !== state.sessionEpoch || seq !== refreshSeq) return;
+    throw err;
+  }
+  // 过期会话或更晚发出的刷新已返回时，丢弃本次结果。
+  if (epoch !== state.sessionEpoch || seq !== refreshSeq || !state.user) return;
   state.rooms = avail.rooms;
   state.bookings = bookings.items;
   state.totalBookings = bookings.total;
@@ -301,32 +432,37 @@ async function refresh() {
 
 async function refreshAdmin() {
   if (!state.user?.is_admin) return;
+  const epoch = state.sessionEpoch;
+  let stats;
   try {
-    const stats = await api('GET', '/api/admin/stats');
-    const box = $('#admin-stats');
-    box.replaceChildren();
-    // 后端返回六个口径，这里必须全部显示。以前只渲染前四项，已完成和
-    // 已释放的数拿不到，管理员看到「累计 100 / 有效 12」会以为数据坏了。
-    const items = [
-      ['有效预约', stats.active_bookings],
-      ['累计预约', stats.total_bookings],
-      ['已完成', stats.completed_bookings],
-      ['已释放', stats.released_bookings],
-      ['注册用户', stats.users],
-      ['房间数', stats.rooms],
-    ];
-    for (const [label, value] of items) {
-      const wrap = el('div', 'stat');
-      wrap.append(el('span', 'num', String(value)));
-      wrap.append(el('span', 'lbl', label));
-      box.append(wrap);
-    }
+    stats = await api('GET', '/api/admin/stats');
   } catch (err) {
-    toast(err.message, 'error');
+    if (epoch === state.sessionEpoch) toast(err.message, 'error');
     return;
   }
+  if (epoch !== state.sessionEpoch) return;
+  const box = $('#admin-stats');
+  box.replaceChildren();
+  // 后端返回六个口径，这里必须全部显示。以前只渲染前四项，已完成和
+  // 已释放的数拿不到，管理员看到「累计 100 / 有效 12」会以为数据坏了。
+  const items = [
+    ['有效预约', stats.active_bookings],
+    ['累计预约', stats.total_bookings],
+    ['已完成', stats.completed_bookings],
+    ['已释放', stats.released_bookings],
+    ['注册用户', stats.users],
+    ['房间数', stats.rooms],
+  ];
+  for (const [label, value] of items) {
+    const wrap = el('div', 'stat');
+    wrap.append(el('span', 'num', String(value)));
+    wrap.append(el('span', 'lbl', label));
+    box.append(wrap);
+  }
   await renderAdminRooms();
+  if (epoch !== state.sessionEpoch) return;
   await refreshSettings();
+  if (epoch !== state.sessionEpoch) return;
   await refreshQuery();
 }
 
@@ -346,9 +482,27 @@ function localDay(offsetDays = 0) {
   return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
+// 关闭时段表单的日期默认跟随首页所选日期，但只在管理员没有手选过时更新；
+// 重渲染（停用房间、刷新管理区）和主日期切换都走这里。
+function syncCloseDayDefault() {
+  const closeDay = $('#close-day');
+  if (!closeDay) return;
+  const desiredDefault = state.day || localDay();
+  if (!closeDay.value
+      || (state.closeDayAuto !== null
+        && closeDay.value === state.closeDayAuto
+        && desiredDefault !== state.closeDayAuto)) {
+    closeDay.value = desiredDefault;
+  }
+  state.closeDayAuto = desiredDefault;
+}
+
 async function renderAdminRooms() {
+  const epoch = state.sessionEpoch;
   const box = $('#admin-rooms');
   const rooms = await api('GET', '/api/admin/rooms');
+  if (epoch !== state.sessionEpoch) return;
+  const focusKey = captureFocusKey(box);
   box.replaceChildren();
 
   // 关闭时段表单的房间下拉框复用同一份数据：这里每渲染一次房间列表，
@@ -384,10 +538,13 @@ async function renderAdminRooms() {
     querySelect.value = queryPrevious;
   }
 
-  $('#close-day').value = state.day || localDay();
+  // 只在首次初始化、或主日期切换且管理员没有手选过关闭日期时填默认值；
+  // 重渲染（停用房间、刷新管理区）必须保留管理员已选日期，避免关错日期。
+  syncCloseDayDefault();
 
   if (!rooms.length) {
     box.append(el('div', 'empty', '还没有房间。'));
+    restoreFocus(box, focusKey, '#release-btn');
     return;
   }
 
@@ -405,10 +562,12 @@ async function renderAdminRooms() {
 
     const btn = el('button', room.active ? 'ghost' : 'primary',
       room.active ? '停用' : '恢复');
+    btn.dataset.focusKey = `admin-room-toggle-${room.id}`;
     btn.addEventListener('click', () => toggleRoom(room));
     row.append(btn);
     box.append(row);
   }
+  restoreFocus(box, focusKey, '#release-btn');
 }
 
 async function toggleRoom(room) {
@@ -440,7 +599,9 @@ async function toggleRoom(room) {
 
 async function refreshSettings() {
   if (!state.user?.is_admin) return;
+  const epoch = state.sessionEpoch;
   const data = await api('GET', '/api/admin/settings');
+  if (epoch !== state.sessionEpoch) return;
   const form = $('#settings-form');
   form.elements.max_advance_days.value = data.max_advance_days;
   form.elements.hold_minutes.value = data.hold_minutes;
@@ -588,8 +749,25 @@ function querySearchParams(filters) {
   return qs;
 }
 
+// 从 Content-Disposition 取文件名：优先 RFC 5987 的 filename*，回退 ASCII。
+function filenameFromDisposition(disposition) {
+  if (!disposition) return '';
+  const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition);
+  if (utf8) {
+    try {
+      return decodeURIComponent(utf8[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      // 编码异常时退回下面的 ASCII 文件名
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition);
+  return plain ? plain[1].trim() : '';
+}
+
 async function refreshQuery(page = state.query.page) {
   if (!state.user?.is_admin) return;
+  const epoch = state.sessionEpoch;
+  const seq = ++querySeq;
   const filters = state.query.filters;
   const qs = querySearchParams(filters);
   qs.set('page', String(page));
@@ -599,9 +777,13 @@ async function refreshQuery(page = state.query.page) {
   try {
     data = await api('GET', `/api/admin/bookings?${qs}`);
   } catch (err) {
+    if (epoch !== state.sessionEpoch || seq !== querySeq) return;
     toast(err.message, 'error');
     return;
   }
+  // 只接受最新一次查询的响应：旧请求晚到时丢弃，不能把新条件的结果
+  // 和分页状态覆盖回旧查询。
+  if (epoch !== state.sessionEpoch || seq !== querySeq || !state.user?.is_admin) return;
 
   state.query.page = data.page;
   state.query.total = data.total;
@@ -621,10 +803,15 @@ async function refreshQuery(page = state.query.page) {
     : `全部预约共 ${data.total} 条`;
 
   const wrap = $('#query-table');
+  const tableFocus = captureFocusKey(wrap);
   wrap.replaceChildren();
   if (!data.items.length) {
     wrap.append(el('div', 'empty', '没有符合条件的预约。'));
-    $('#query-pager').replaceChildren();
+    const pager = $('#query-pager');
+    const pagerFocus = captureFocusKey(pager);
+    pager.replaceChildren();
+    restoreFocus(wrap, tableFocus, '#admin-query-form button[type="submit"]');
+    restoreFocus(pager, pagerFocus, '#admin-query-form button[type="submit"]');
     return;
   }
 
@@ -660,18 +847,23 @@ async function refreshQuery(page = state.query.page) {
   wrap.append(table);
 
   const pager = $('#query-pager');
+  const pagerFocus = captureFocusKey(pager);
   pager.replaceChildren();
   if (data.pages > 1) {
     const prev = el('button', 'ghost', '上一页');
+    prev.dataset.focusKey = 'query-prev';
     prev.disabled = data.page <= 1;
     prev.addEventListener('click', () => refreshQuery(data.page - 1));
     const next = el('button', 'ghost', '下一页');
+    next.dataset.focusKey = 'query-next';
     next.disabled = data.page >= data.pages;
     next.addEventListener('click', () => refreshQuery(data.page + 1));
     pager.append(prev);
     pager.append(el('span', 'pageinfo', `${data.page} / ${data.pages}`));
     pager.append(next);
   }
+  restoreFocus(wrap, tableFocus, '#admin-query-form button[type="submit"]');
+  restoreFocus(pager, pagerFocus, '#admin-query-form button[type="submit"]');
 }
 
 function bindQuery() {
@@ -687,15 +879,64 @@ function bindQuery() {
     refreshQuery(1).catch((err) => toast(err.message, 'error'));
   });
 
-  $('#export-btn').addEventListener('click', () => {
+  $('#export-btn').addEventListener('click', async () => {
     // 导出用「当前筛选条件」，而不是上一次点查询时的条件 —— 用户改完
     // 筛选直接点导出，期望的显然是眼前这组条件。
     const filters = readQueryFilters();
     const qs = querySearchParams(filters);
-    // 用 location.assign 而不是 fetch：这是文件下载，交给浏览器处理
-    // 才能触发「保存到磁盘」，用 fetch 拿到 blob 再存反而多一步且
-    // 大文件会占内存。同源请求会自动带上会话 cookie。
-    window.location.assign(`/api/admin/bookings.csv?${qs}`);
+    const btn = $('#export-btn');
+    const hadFocus = document.activeElement === btn;
+    btn.disabled = true;
+    try {
+      // 用 fetch 而不是 location.assign：会话失效时后端返回 401 JSON，
+      // 直接导航会把整页替换成原始 JSON；这里先检查状态与类型，失败走
+      // toast / 登录失效处理，成功再把 CSV 转成 blob 触发下载。
+      const res = await fetch(`/api/admin/bookings.csv?${qs}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+      });
+      const contentType = res.headers.get('Content-Type') || '';
+      if (!res.ok || !/text\/csv/i.test(contentType)) {
+        let payload = null;
+        try {
+          payload = await res.json();
+        } catch {
+          payload = null;
+        }
+        if (payload?.code === 'login_required' && state.user) {
+          handleSessionExpired();
+          return;
+        }
+        if (payload?.code === 'password_change_required' && state.user) {
+          state.user.must_change_password = true;
+          boot();
+          toast(payload.error || '首次登录需要先修改密码', 'error');
+          return;
+        }
+        toast(payload?.error || `导出失败（${res.status}）`, 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const filename = filenameFromDisposition(res.headers.get('Content-Disposition'))
+        || `预约记录-${localDay()}.csv`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.hidden = true;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('CSV 已开始导出', 'ok');
+    } catch (err) {
+      toast(err?.message || '导出失败，请稍后重试', 'error');
+    } finally {
+      btn.disabled = false;
+      if (hadFocus && state.user?.is_admin && btn.offsetParent !== null) {
+        btn.focus({ preventScroll: true });
+      }
+    }
   });
 
   // 筛选条件变化时不自动查询，避免每改一个下拉框就打一次接口。
@@ -712,25 +953,63 @@ function boot() {
   $('#main-view').classList.toggle('hidden', !loggedIn);
   renderAdminVisibility();
   if (loggedIn && !mustChange) {
+    showLoadingPlaceholder();
+    const epoch = state.sessionEpoch;
     loadDays()
-      .then(refresh)
-      .then(refreshAdmin)
-      .catch((err) => toast(err.message, 'error'));
+      .then(() => (epoch === state.sessionEpoch ? refresh() : undefined))
+      .then(() => (epoch === state.sessionEpoch ? refreshAdmin() : undefined))
+      .catch((err) => {
+        if (epoch === state.sessionEpoch) toast(err.message, 'error');
+      });
+  }
+}
+
+// 新数据加载完成前先显示占位，旧数据已在 resetClientData 里清空。
+function showLoadingPlaceholder() {
+  const grid = $('#grid');
+  if (grid) grid.replaceChildren(el('div', 'empty', '正在加载房间…'));
+  const bookings = $('#my-bookings');
+  if (bookings) bookings.replaceChildren(el('div', 'empty', '正在加载预约…'));
+  if (state.user?.is_admin) {
+    const stats = $('#admin-stats');
+    if (stats) stats.replaceChildren(el('div', 'empty', '正在加载管理数据…'));
+    const queryTable = $('#query-table');
+    if (queryTable) queryTable.replaceChildren(el('div', 'empty', '正在加载查询结果…'));
   }
 }
 
 // ---------------------------------------------------------------- 绑定
 
 function bindTabs() {
-  for (const tab of document.querySelectorAll('.tab')) {
-    tab.addEventListener('click', () => {
-      for (const t of document.querySelectorAll('.tab')) t.classList.remove('active');
-      tab.classList.add('active');
-      const target = tab.dataset.tab;
-      $('#login-form').classList.toggle('hidden', target !== 'login');
-      $('#register-form').classList.toggle('hidden', target !== 'register');
-    });
+  const tabs = Array.from(document.querySelectorAll('.tab'));
+  if (!tabs.length) return;
+  function activate(tab) {
+    for (const t of tabs) {
+      const active = t === tab;
+      t.classList.toggle('active', active);
+      t.setAttribute('aria-selected', active ? 'true' : 'false');
+      t.tabIndex = active ? 0 : -1;
+    }
+    const target = tab.dataset.tab;
+    $('#login-form').classList.toggle('hidden', target !== 'login');
+    $('#register-form').classList.toggle('hidden', target !== 'register');
   }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(tab));
+    tab.addEventListener('keydown', (e) => {
+      let next = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = tabs[(index + 1) % tabs.length];
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = tabs[(index - 1 + tabs.length) % tabs.length];
+      else if (e.key === 'Home') next = tabs[0];
+      else if (e.key === 'End') next = tabs[tabs.length - 1];
+      if (!next) return;
+      e.preventDefault();
+      next.focus();
+      activate(next);
+    });
+  });
+  const initial = tabs.find((t) => t.getAttribute('aria-selected') === 'true') || tabs[0];
+  activate(initial);
 }
 
 function bindForms() {
@@ -738,11 +1017,12 @@ function bindForms() {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      state.user = await api('POST', '/api/login', {
+      const user = await api('POST', '/api/login', {
         student_no: fd.get('student_no'),
         password: fd.get('password'),
       });
-      e.target.reset();
+      resetClientData();
+      state.user = user;
       boot();
     } catch (err) {
       toast(err.message, 'error');
@@ -753,12 +1033,13 @@ function bindForms() {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      state.user = await api('POST', '/api/register', {
+      const user = await api('POST', '/api/register', {
         student_no: fd.get('student_no'),
         name: fd.get('name'),
         password: fd.get('password'),
       });
-      e.target.reset();
+      resetClientData();
+      state.user = user;
       boot();
       toast('注册成功', 'ok');
     } catch (err) {
@@ -795,6 +1076,7 @@ async function init() {
   $('#day-select').addEventListener('change', (e) => {
     state.day = e.target.value;
     state.page = 1; // 换日期回到第一页
+    syncCloseDayDefault();
     refresh().catch((err) => toast(err.message, 'error'));
   });
   $('#refresh-btn').addEventListener('click', () => {

@@ -6,7 +6,8 @@
 > **本指南已在真实免费号上完整跑通**（2026-12-10），线上地址
 > <https://UwithCf.pythonanywhere.com>。下面标注「实测」的段落是照着做
 > 一遍之后回填的，与界面上的按钮名一一对应；`tools/pa_check.py` 可以对
-> 任意已部署实例跑 26 项端到端自检。
+> 任意已部署实例跑端到端自检（完整模式 26 项；`--read-only` 只读模式
+> 会跳过写操作，项数相应减少）。
 >
 > 环境实测值：Python **3.13.1**、Flask **3.1.3**、Web App 到期
 > **2027-01-10**、Let's Encrypt 证书到期 **2027-06-10**（自动续期）。
@@ -150,17 +151,29 @@
    > 默认模板（里面是 `# This file contains the WSGI configuration required to
    > serve your web app`），覆盖不彻底就会 502。
 
-   **本仓库提供了自检脚本**，可以一次跑完 26 项端到端检查：
+   **本仓库提供了自检脚本**，可以一次跑完端到端检查（完整模式 26 项）：
 
    ```bash
    # 在你自己电脑上跑，不是服务器上
    python tools/pa_check.py --base https://你的用户名.pythonanywhere.com
+   # 只想确认线上正常、不写数据时（不注册、不建/取消预约）
+   python tools/pa_check.py --base https://你的用户名.pythonanywhere.com --read-only
    ```
 
    它覆盖探活、房间列表、中文名往返、注册登录、预约、重复预约被拒、取消、
-   未登录越权、安全响应头。中文那条专门抓编码事故——PowerShell 的
+   未登录越权、安全响应头，并会真的向 `http://` 地址发请求确认强制 HTTPS
+   跳转（见下方安全清单）。中文那条专门抓编码事故——PowerShell 的
    `Invoke-RestMethod` 会按 Latin-1 解 JSON，把正常的 `部署自检` 显示成
    `é¨ç½²èªæ£`，看起来像服务端存坏了，其实没坏。
+
+   自检账号说明：学号由 `--base` 经 sha256 推导（`2024` + 6 位数字，跨进程
+   稳定），姓名固定为「部署自检」。脚本**先尝试登录该账号，不存在时才注册**，
+   所以同一站点反复运行只会留下这一个可识别的账号，不再每次新增随机用户。
+   `--read-only` 只登录已有账号、绝不注册，也不会创建/取消预约（相关项显示
+   `[SKIP]`）；如果站点还从未完整运行过一次，只读模式会因自检账号不存在而
+   报 FAIL。房间检查只要求 `/api/rooms` 返回至少 4 个有效房间且中文名正常，
+   不再要求恰好 4 个或必须包含 `A101`；预约时段会自动挑第一个有空位的房间，
+   管理员新增/停用/改名房间不会让自检误报。
 
 9. **首次登录立即修改管理员密码**：用第 4 步打印出来的初始密码登录，
    页面会只显示「修改密码」卡片；改完后即可使用全部功能。
@@ -192,7 +205,16 @@
    登录节流的**正确性**（查询自带时间下界），但表只增不减会一直长下去。
 
 脚本结束时会打印 `已释放 N 个超时预约，已结束 M 个到期预约，已清理 K 条
-过期登录失败记录`。本地也可以直接跑它验证：`python scripts/release_expired.py`。
+过期登录失败记录`。数据库路径优先级为 `--db` 参数 > `BOOKING_DB` 环境变量 >
+默认 `instance/booking.sqlite3`；本地验证可显式指定：
+
+```bash
+python scripts/release_expired.py --db instance/booking.sqlite3
+```
+
+脚本不会自动创建空库：数据库文件不存在、不是 SQLite 文件或缺少 `user` /
+`booking` / `login_attempt` 等必要表时，会打印明确错误并以非零状态退出，
+避免把 `BOOKING_DB` 写错路径时悄悄在默认位置建一个空库、再去操作错库。
 
 后台管理页的「立刻释放超时预约」按钮跑的是**同样三件事**（`POST
 /api/admin/release-expired`）。两边必须一致：只做前两件的话，管理员点按钮
@@ -206,11 +228,17 @@
 等于预约功能失效。这条判据正是「低频也能用」的前提，改它之前想清楚。
 
 如果你用的是 2026-01-15 之前注册的老免费号，或者升到了付费版：
-**Tasks** 标签页 → 新建任务，命令填：
+**Tasks** 标签页 → 新建任务，命令填（**必须显式带 `--db`**：Tasks 不会继承
+Web 标签页里设置的 `BOOKING_DB` 环境变量，不传就会操作默认路径下的库）：
 
 ```
-/home/你的用户名/.virtualenvs/booking-env/bin/python /home/你的用户名/booking-system/scripts/release_expired.py
+/home/你的用户名/.virtualenvs/booking-env/bin/python /home/你的用户名/booking-system/scripts/release_expired.py --db /home/你的用户名/booking-system/instance/booking.sqlite3
 ```
+
+如果不想改命令行，也可以在命令前加环境变量
+`BOOKING_DB=/home/你的用户名/booking-system/instance/booking.sqlite3`（优先级
+低于 `--db`）。注意任务命令里的路径要和 Web App 实际使用的库完全一致；写错
+路径时脚本会报错退出，而不是新建空库继续跑。
 
 付费版可以设成每小时一次，老免费号只能每天一次。
 
@@ -271,6 +299,11 @@ python -m pytest tests/ -v
 python tools/mutation_check.py     # 验证并发测试是否真的有效
 ```
 
+`mutation_check.py` 会在临时目录复制一份项目，只在临时副本里注入「延迟事务 +
+check-then-act」缺陷并跑并发测试，运行结束即删除副本，**不会修改工作区里的
+`app/services/booking.py` 或 `app/db.py`**；即使中途被强杀，受控源码也不会
+停留在变异状态。
+
 ---
 
 ## 方案 C：其他平台（未逐一验证）
@@ -309,12 +342,20 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 - [ ] 响应头里有 `Content-Security-Policy`（用浏览器 F12 的 Network 面板看一眼
       任意响应即可）。这条头只允许同源资源，所以**如果你在模板里加过内联脚本
       或 CDN 链接，页面会直接白屏**——那是 CSP 在起作用，不是服务器坏了
-- [ ] 跑一遍 `python tools/pa_check.py --base https://你的域名`，26 项全过
+- [ ] 跑一遍 `python tools/pa_check.py --base https://你的域名`，完整模式 26 项全过
+      （若只想只读检查，用 `--read-only`，此时跳过写操作项）
 
 > 上面这些在真实免费号上逐条验过（2026-12-10）。其中响应头三项
 > （`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、
-> `Content-Security-Policy`）与 `force_https` 的 302 跳转，都是站点起来之后
-> 直接 `curl -I` 确认的，不是照着代码抄的清单。
+> `Content-Security-Policy`）是站点起来之后直接 `curl -I` 确认的。
+>
+> 强制 HTTPS 跳转需要单独说明：**应用代码本身不实现 HTTP→HTTPS 重定向**
+> （`app/factory.py` 没有相关逻辑），线上依赖部署平台配置——PythonAnywhere
+> 在 Web 标签页打开 **Force HTTPS**，平台层对 `http://` 请求返回 301/302 并
+> 指向 `https://`。`tools/pa_check.py` 的「强制 HTTPS 跳转可用」一项会真实
+> 向 `http://` 版本发请求，断言返回 301/302 且 `Location` 以 `https://` 开头；
+> 平台没开 Force HTTPS 或网络不可达时会明确 FAIL。该探测不依赖本机已联网
+> 运行，上线后应在能访问站点的环境执行一次 `pa_check.py` 确认。
 
 ### 登录节流：学号 + IP 双维度
 

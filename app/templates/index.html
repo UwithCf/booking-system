@@ -15,21 +15,21 @@
   <main>
     <!-- 登录 / 注册 -->
     <section id="auth-view" class="card hidden">
-      <div class="tabs">
-        <button class="tab active" data-tab="login">登录</button>
-        <button class="tab" data-tab="register">注册</button>
+      <div class="tabs" role="tablist" aria-label="登录或注册">
+        <button type="button" class="tab active" id="tab-login" data-tab="login" role="tab" aria-selected="true" aria-controls="login-form" tabindex="0">登录</button>
+        <button type="button" class="tab" id="tab-register" data-tab="register" role="tab" aria-selected="false" aria-controls="register-form" tabindex="-1">注册</button>
       </div>
 
-      <form id="login-form" class="form">
+      <form id="login-form" class="form" role="tabpanel" aria-labelledby="tab-login">
         <label>学号<input name="student_no" autocomplete="username" required></label>
         <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
         <button type="submit" class="primary">登录</button>
       </form>
 
-      <form id="register-form" class="form hidden">
+      <form id="register-form" class="form hidden" role="tabpanel" aria-labelledby="tab-register">
         <label>学号<input name="student_no" autocomplete="username" required></label>
         <label>姓名<input name="name" required></label>
-        <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" required></label>
+        <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
         <button type="submit" class="primary">注册</button>
       </form>
     </section>
@@ -75,7 +75,7 @@
             <input name="old_password" type="password" autocomplete="current-password" required>
           </label>
           <label>新密码（至少 8 位）
-            <input name="new_password" type="password" autocomplete="new-password" required>
+            <input name="new_password" type="password" autocomplete="new-password" minlength="8" required>
           </label>
           <button type="submit" class="ghost">修改密码</button>
         </form>
@@ -204,7 +204,7 @@
     </section>
   </main>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

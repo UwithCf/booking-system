@@ -60,6 +60,23 @@ def close_db(exc: BaseException | None = None) -> None:
         conn.close()
 
 
+def _schema_statements() -> list[str]:
+    """把 `schema.sql` 拆成单条语句，供显式事务逐条执行。
+
+    不能再用 `executescript`：它在执行前会隐式 COMMIT，无法和迁移放进
+    同一个事务，也没法在多个 worker 同时启动时被 `BEGIN IMMEDIATE`
+    串行化。
+    """
+    statements: list[str] = []
+    buffer = ""
+    for line in SCHEMA_PATH.read_text(encoding="utf-8").splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statements.append(buffer)
+            buffer = ""
+    return statements
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection):
     """显式事务。
@@ -100,10 +117,17 @@ def init_db(db_path: str | Path) -> list[str]:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     try:
-        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
-        applied = migrations.apply(conn)
+        # 建表 + 迁移整批在一个写事务里：PythonAnywhere 多 worker 同时启动
+        # 时，后到的 worker 会排队等待，拿到锁后重新读取最新 user_version，
+        # 不会在两条 worker 之间因为「先查列不存在、再 ALTER」撞出
+        # duplicate column。
+        with transaction(conn):
+            for statement in _schema_statements():
+                conn.execute(statement)
+            applied = migrations.apply(conn)
+        # 数据迁移要算管理员密码 hash，放到写事务外，避免持锁做 CPU 密集
+        # 工作；UPDATE 本身幂等，并发执行也只改同一批行。
         auth_svc.flag_legacy_default_admins(conn)
-        conn.commit()
     finally:
         conn.close()
     return applied

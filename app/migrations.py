@@ -31,6 +31,8 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .db import transaction
+
 
 @dataclass(frozen=True)
 class Migration:
@@ -109,16 +111,15 @@ def _m002_login_attempt(conn: sqlite3.Connection) -> bool:
     """
     if "login_attempt" in _tables(conn):
         return False
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS login_attempt (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            student_no TEXT    NOT NULL,
-            at         TEXT    NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_login_attempt ON login_attempt (student_no, at);
-        """
+    # 不能用 executescript：它会先隐式 COMMIT，破坏 apply() 的整体事务。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS login_attempt ("
+        "id         INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "student_no TEXT    NOT NULL,"
+        "at         TEXT    NOT NULL"
+        ")"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_login_attempt ON login_attempt (student_no, at)")
     return True
 
 
@@ -204,14 +205,21 @@ def current_version(conn: sqlite3.Connection) -> int:
 def apply(conn: sqlite3.Connection) -> list[str]:
     """把库补到最新版本，返回本次**真正改动过结构**的迁移说明。
 
-    每条迁移跑完立刻把版本号写进库，中途失败的话下次从断点继续 ——
-    迁移函数本身幂等，重跑一次也不会把结构改坏。
+    整批迁移在同一个事务里跑完：要么全部成功并推进版本号，要么全部回滚。
+    中途失败后下次启动会从原版本号重试；迁移函数本身仍然保持幂等。
 
     返回值只包含「确实改了东西」的迁移：全新库执行完 `schema.sql` 之后
     结构已经是最新的，此时版本号仍要从 0 推到最新（否则下次启动又会
     重跑一遍），但没有任何结构改动需要报告。区分这两件事，启动日志才
     可信 —— 否则管理员会看到一串吓人的「已升级」，实际什么也没发生。
     """
+    if conn.in_transaction:
+        return _apply_in_transaction(conn)
+    with transaction(conn):
+        return _apply_in_transaction(conn)
+
+
+def _apply_in_transaction(conn: sqlite3.Connection) -> list[str]:
     version = current_version(conn)
     applied: list[str] = []
     for migration in MIGRATIONS:

@@ -14,7 +14,10 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
+import os
+import secrets
 import statistics
 import sys
 import time
@@ -22,6 +25,88 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+# 学号格式约束（见 app/services/auth.py）：4-12 位字母数字。
+_STUDENT_NO_MAX = 12
+_RUN_ID_ENTROPY_WIDTH = 5
+# 进程内调用计数：同一毫秒内连续生成多个批次号也不会撞（跨进程由 pid+随机保证）。
+_run_id_counter = itertools.count()
+
+
+def _base36(value: int, width: int) -> str:
+    """把非负整数编码成固定宽度的 base36 小写字符串。"""
+    if value < 0:
+        raise ValueError("value 不能为负")
+    chars: list[str] = []
+    for _ in range(width):
+        value, rem = divmod(value, 36)
+        chars.append(_BASE36[rem])
+    if value:
+        raise ValueError(f"数值超出 {width} 位 base36 能表示的范围")
+    return "".join(reversed(chars))
+
+
+def index_width(workers: int) -> int:
+    """每批用户序号占用的 base36 位数（至少 2 位，容纳 0..1295）。"""
+    if workers < 1:
+        raise ValueError("workers 至少为 1")
+    width = 2
+    while 36**width < workers:
+        width += 1
+    return width
+
+
+def run_id_width(workers: int) -> int:
+    """批次号长度，保证 `lt` + run_id + 序号 总长不超过学号上限。"""
+    width = _STUDENT_NO_MAX - 2 - index_width(workers)
+    if width < 1 + _RUN_ID_ENTROPY_WIDTH:
+        raise ValueError("并发用户数过大，学号长度不足以同时容纳批次号与序号")
+    return width
+
+
+def make_run_id(
+    width: int = 8,
+    *,
+    now_ns: int | None = None,
+    pid: int | None = None,
+    rand: int | None = None,
+) -> str:
+    """生成一次压测批次号（小写 base36，长度 width）。
+
+    旧实现的批次号只精确到秒（`%H%M%S`，6 位）且没有进程/随机成分：
+    同秒启动两次、或上一次运行残留同秒用户时，学号会碰撞并注册 409。
+    现在由「毫秒时间戳低位 + 进程号/随机/调用计数混合片段」组成：
+
+    - 混合部分固定占 5 位 base36（36^5 ≈ 6 千万种），把 pid、`secrets`
+      随机值和进程内调用计数混在一起；同进程连续调用由计数保证不撞，
+      跨进程同时启动由 pid + 随机保证几乎不撞；
+    - 时间部分占 width-5 位 base36 毫秒（默认 width=8 时为 3 位，约 46.6 秒
+      回绕），负责区分不同时刻的批次。
+
+    学号总长固定不超过 12 位：`lt`(2) + width + 序号位数 <= 12。
+    """
+    if width < 1 + _RUN_ID_ENTROPY_WIDTH:
+        raise ValueError(f"批次号至少需要 {1 + _RUN_ID_ENTROPY_WIDTH} 位（1 位时间 + 5 位混合）")
+    now_ns = time.time_ns() if now_ns is None else now_ns
+    pid = os.getpid() if pid is None else pid
+    space = 36**_RUN_ID_ENTROPY_WIDTH
+    if rand is None:
+        # 显式传入 rand 时保持纯函数（测试可复现）；默认路径带进程内计数。
+        rand = secrets.randbelow(space) + next(_run_id_counter) * 100003
+    time_width = width - _RUN_ID_ENTROPY_WIDTH
+    time_part = (now_ns // 1_000_000) % (36**time_width)
+    entropy = (rand + pid * 7919) % space
+    return _base36(time_part, time_width) + _base36(entropy, _RUN_ID_ENTROPY_WIDTH)
+
+
+def student_no_for(run_id: str, idx: int, idx_width: int = 2) -> str:
+    """由批次号 + 序号生成压测学号（如 `ltab12cd3401`）。"""
+    return f"lt{run_id}{_base36(idx, idx_width)}"
+
+
+class RunIdCollision(RuntimeError):
+    """注册碰到 409：批次号与已有用户撞了，调用方应换一个批次号重试。"""
 
 
 def request(method: str, url: str, body: dict | None = None, cookie: str = "") -> tuple[int, dict]:
@@ -44,7 +129,7 @@ def request(method: str, url: str, body: dict | None = None, cookie: str = "") -
         return 0, {"error": str(exc)}
 
 
-def make_user(base: str, idx: int, run_id: str) -> tuple[str, float]:
+def make_user(base: str, idx: int, run_id: str, idx_width: int = 2) -> tuple[str, float]:
     """注册一个用户并返回其 cookie。
 
     `run_id` 是每次运行唯一的批次号。学号如果只按序号生成（`lt000001`），
@@ -52,7 +137,7 @@ def make_user(base: str, idx: int, run_id: str) -> tuple[str, float]:
     退出——看起来像服务器坏了，其实只是压测脚本不能重复运行。带上批次号
     之后，同一个库可以反复压，互不干扰。
     """
-    student_no = f"lt{run_id}{idx:04d}"
+    student_no = student_no_for(run_id, idx, idx_width)
     start = time.perf_counter()
     status, payload = request(
         "POST",
@@ -60,6 +145,8 @@ def make_user(base: str, idx: int, run_id: str) -> tuple[str, float]:
         {"student_no": student_no, "name": f"压测{idx}", "password": "password123"},
     )
     elapsed = time.perf_counter() - start
+    if status == 409:
+        raise RunIdCollision(f"学号 {student_no} 已存在（409）")
     if status not in (200, 201):
         raise RuntimeError(f"注册失败 {status}: {payload}")
     # 从 Set-Cookie 拿 session。登录同样要包起来：服务器半路挂掉的话，
@@ -150,8 +237,6 @@ def main() -> int:
 
     base = args.base.rstrip("/")
     day = (date.today() + timedelta(days=1)).isoformat()
-    # 批次号：同一次运行内所有学号共享，跨次运行各不相同。
-    run_id = f"{time.strftime('%H%M%S')}"
 
     period = args.period
     try:
@@ -180,21 +265,39 @@ def main() -> int:
     # 用户要的并发数不够时就补到 free+1：至少有一个必然失败的人。
     workers = max(args.workers, free + 1)
     expected = min(workers, free)
+    # 批次号：同一次运行内所有学号共享；毫秒 + 进程/随机片段，跨次跨进程唯一。
+    idx_width = index_width(workers)
+    run_id = make_run_id(run_id_width(workers))
 
     print(f"目标: {base}   房间: {args.room}   日期: {day}   时段: {period}")
     print(f"容量: {capacity}   剩余: {free}   期望成功: {expected}")
-    print(f"并发: {workers} 个用户   批次: {run_id}\n")
+    print(f"并发: {workers} 个用户\n")
 
     print("准备用户…")
     t0 = time.perf_counter()
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            prepared = list(pool.map(lambda i: make_user(base, i, run_id), range(workers)))
+        prepared = None
+        for attempt in range(3):
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    prepared = list(
+                        pool.map(
+                            lambda i, rid=run_id: make_user(base, i, rid, idx_width),
+                            range(workers),
+                        )
+                    )
+                break
+            except RunIdCollision as exc:
+                if attempt == 2:
+                    raise
+                print(f"  批次号冲突（{exc}），换新批次号重试…")
+                run_id = make_run_id(run_id_width(workers))
     except RuntimeError as exc:
         print(f"[失败] {exc}")
         return 1
+    assert prepared is not None
     cookies = [c for c, _ in prepared]
-    print(f"  完成 {len(cookies)} 个用户，耗时 {time.perf_counter() - t0:.2f}s\n")
+    print(f"  完成 {len(cookies)} 个用户，批次 {run_id}，耗时 {time.perf_counter() - t0:.2f}s\n")
 
     def attempt(cookie: str) -> tuple[int, float]:
         start = time.perf_counter()

@@ -3,7 +3,16 @@
 PythonAnywhere 的定时任务（Tasks 页面）是**付费功能**：2026-01-15 之后注册的
 免费账号没有它，只有之前注册的老号还保留「每天一次」。付费版与老免费号填入：
 
-    /home/<用户名>/.virtualenvs/<环境>/bin/python /home/<用户名>/<项目>/scripts/release_expired.py
+    /home/<用户名>/.virtualenvs/<环境>/bin/python /home/<用户名>/<项目>/scripts/release_expired.py \
+        --db /home/<用户名>/<项目>/instance/booking.sqlite3
+
+数据库路径的优先级：`--db` 参数 > `BOOKING_DB` 环境变量 > 默认
+`<项目>/instance/booking.sqlite3`。Windows 计划任务 / PythonAnywhere Tasks 的
+shell 不会自动继承 Web App 里的环境变量，自定义了 `BOOKING_DB` 时必须显式传
+`--db`（或 `BOOKING_DB=...`）。**脚本拒绝在数据库文件不存在或缺少必要表时
+继续运行**：`sqlite3.connect` 默认会自动新建一个空文件，随后的查询只会报
+`no such table`，看起来像代码坏了，实际是连错了库——现在会在建连接之前就
+明确报错并非零退出，不留下空库。
 
 新注册的免费号没有定时任务，替代办法是后台管理页的「立刻释放超时预约」按钮
 （`POST /api/admin/release-expired`），它调用的是与这里同一组函数。
@@ -30,7 +39,9 @@ PythonAnywhere 的定时任务（Tasks 页面）是**付费功能**：2026-01-15
 
 from __future__ import annotations
 
+import argparse
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -42,9 +53,59 @@ from app.db import connect
 from app.services.auth import purge_old_attempts
 from app.services.booking import complete_finished, release_expired
 
+# 脚本与后台按钮跑的三件事依赖这些表；缺任何一张都说明连到了空库/错库。
+REQUIRED_TABLES = ("user", "booking", "login_attempt", "slot", "room", "setting")
 
-def main() -> int:
-    db_path = os.environ.get("BOOKING_DB", str(_ROOT / "instance" / "booking.sqlite3"))
+
+def resolve_db_path(db_arg: str | None = None) -> Path:
+    """按 `--db` > `BOOKING_DB` > 默认路径的优先级确定数据库文件。"""
+    if db_arg:
+        return Path(db_arg).expanduser()
+    from_env = os.environ.get("BOOKING_DB")
+    if from_env:
+        return Path(from_env).expanduser()
+    return _ROOT / "instance" / "booking.sqlite3"
+
+
+def validate_db(path: Path) -> str | None:
+    """检查数据库文件存在且包含必要的表。
+
+    返回错误说明；没问题时返回 None。这里必须用只读连接，且在任何
+    `connect()` 之前完成——`sqlite3.connect` 会悄悄创建不存在的空文件。
+    """
+    if not path.exists():
+        return f"数据库文件不存在: {path}（不会自动创建空库；请检查 --db 或 BOOKING_DB）"
+    if not path.is_file():
+        return f"数据库路径不是文件: {path}"
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return f"无法读取数据库 {path}: {exc}"
+    present = {row[0] for row in rows}
+    missing = [name for name in REQUIRED_TABLES if name not in present]
+    if missing:
+        return f"数据库 {path} 缺少必要的表: {', '.join(missing)}（是否连到了空库或错的库？）"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="释放超时未签到的预约并收尾已结束的预约")
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="数据库文件路径；不传时依次取 BOOKING_DB 环境变量、默认 instance/booking.sqlite3",
+    )
+    args = parser.parse_args(argv)
+    db_path = resolve_db_path(args.db)
+    error = validate_db(db_path)
+    if error:
+        print(f"[错误] {error}", file=sys.stderr)
+        return 2
     conn = connect(db_path)
     try:
         released = release_expired(conn)

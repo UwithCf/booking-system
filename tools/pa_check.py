@@ -3,6 +3,18 @@
 用法：
     python tools/pa_check.py                       # 默认查 UwithCf.pythonanywhere.com
     python tools/pa_check.py --base https://xxx    # 指定站点
+    python tools/pa_check.py --base https://xxx --read-only   # 只读模式
+
+说明：
+- 自检账号的学号由 base 经 sha256 推导，**跨进程稳定**，不会再每次运行生成
+  一个随机学号。默认先用该账号登录，账号不存在时才注册；因此同一站点反复
+  运行只会留下一个可识别的自检账号（`2024xxxxxx`，姓名「部署自检」）。
+- `--read-only`：只登录已有自检账号、不注册新账号、不创建/取消预约；适合
+  只想确认线上是否正常、不想写数据的场景。账号不存在时相关检查会失败/跳过。
+- `force_https` 的 301/302 跳转并非本应用实现，而是部署平台（PythonAnywhere
+  Web 页的 Force HTTPS）负责。脚本会真的向 `http://` 版本发请求并检查
+  301/302 + Location 指向 https；平台没开强制 HTTPS 时这一项会 FAIL，这是
+  真实结论而不是误报。
 
 为什么用 Python 而不是 curl/PowerShell：Windows 的 PowerShell 5.1 在
 `Invoke-RestMethod` 里默认按 Latin-1 解 JSON，中文会显示成 `é¨ç½²`，
@@ -12,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import urllib.error
@@ -20,9 +33,12 @@ from datetime import date, timedelta
 from http.cookiejar import CookieJar
 
 DEFAULT_BASE = "https://UwithCf.pythonanywhere.com"
+CHECK_NAME = "部署自检"
+CHECK_PASSWORD = "Check123456"
 
 _passed = 0
 _failed = 0
+_skipped = 0
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -33,6 +49,19 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     else:
         _failed += 1
         print(f"  [FAIL] {name}" + (f"  {detail}" if detail else ""))
+
+
+def skip(name: str, detail: str = "") -> None:
+    global _skipped
+    _skipped += 1
+    print(f"  [SKIP] {name}" + (f"  {detail}" if detail else ""))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """不跟随 3xx，让调用方能看到真实的 301/302 与 Location。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class Client:
@@ -56,6 +85,9 @@ class Client:
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
             return exc.code, _maybe_json(raw)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            # 连不上时不要在第一条请求就 traceback，交给 check() 报 FAIL。
+            return 0, {"error": str(exc)}
 
     def get(self, path: str):
         return self.request("GET", path)
@@ -71,12 +103,108 @@ def _maybe_json(raw: str):
         return raw
 
 
-def main() -> int:
+def self_check_student_no(base: str) -> str:
+    """由站点地址推导确定性学号：`2024` + 6 位数字，共 10 位（合法范围 4-12 位）。
+
+    用 sha256 而不是内置 `hash()`：后者带每进程随机盐，每次运行学号都不同，
+    会在线上越积越多测试用户。这里同一 base 永远得到同一学号。
+    """
+    digest = hashlib.sha256(base.rstrip("/").lower().encode("utf-8")).digest()
+    number = int.from_bytes(digest[:4], "big") % 1_000_000
+    return f"2024{number:06d}"
+
+
+def account_login_or_register(
+    client: Client,
+    student_no: str,
+    password: str,
+    name: str = CHECK_NAME,
+    *,
+    read_only: bool = False,
+) -> dict:
+    """先登录已有自检账号，不存在（401）时再注册；只读模式绝不注册。
+
+    返回 `{"ok": bool, "action": str, "status": int, "body": ...}`。
+    action 取值：`logged_in` / `registered` / `read_only_login_failed` /
+    `login_failed` / `register_failed`。
+    """
+    status, body = client.post("/api/login", {"student_no": student_no, "password": password})
+    if status == 200:
+        return {"ok": True, "action": "logged_in", "status": status, "body": body}
+    if read_only:
+        return {
+            "ok": False,
+            "action": "read_only_login_failed",
+            "status": status,
+            "body": body,
+        }
+    if status != 401:
+        # 429（节流）等异常不应当靠注册绕过，直接如实报告。
+        return {"ok": False, "action": "login_failed", "status": status, "body": body}
+    status, body = client.post(
+        "/api/register",
+        {"student_no": student_no, "name": name, "password": password},
+    )
+    if status in (200, 201):
+        return {"ok": True, "action": "registered", "status": status, "body": body}
+    return {"ok": False, "action": "register_failed", "status": status, "body": body}
+
+
+def _derive_http_base(base: str) -> str | None:
+    """把 https base 换成 http 版本；本身是 http base 则原样返回。"""
+    base = base.rstrip("/")
+    if base.startswith("https://"):
+        return "http://" + base[len("https://") :]
+    if base.startswith("http://"):
+        return base
+    return None
+
+
+def probe_https_redirect(base: str, timeout: float = 30.0) -> tuple[bool, str]:
+    """真实向 http 地址发请求，要求返回 301/302 且 Location 指向 https。
+
+    应用代码本身没有 HTTP→HTTPS 重定向（见 app/factory.py），线上依赖
+    PythonAnywhere 的 Force HTTPS 平台设置；没开时这里必须明确 FAIL，
+    不能因为传入的 base 是 https 就空通过。
+    """
+    http_base = _derive_http_base(base)
+    if http_base is None:
+        return False, f"无法从 base={base!r} 推导出 http 地址"
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(http_base + "/", headers={"Accept": "text/html"}, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.status
+            location = resp.headers.get("Location", "")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        location = exc.headers.get("Location", "") if exc.headers is not None else ""
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, f"请求 {http_base}/ 失败: {exc}"
+    if status not in (301, 302):
+        return False, (
+            f"GET {http_base}/ 返回 {status}，没有 301/302 跳转（请检查平台侧强制 HTTPS 配置）"
+        )
+    if not location.lower().startswith("https://"):
+        return False, f"status={status} 但 Location={location!r} 未指向 https"
+    return True, f"status={status} Location={location}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _passed, _failed, _skipped
+    _passed = _failed = _skipped = 0
+
     parser = argparse.ArgumentParser(description="PythonAnywhere 部署自检")
     parser.add_argument("--base", default=DEFAULT_BASE)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="只读模式：不注册新账号、不创建/取消预约，只登录已有自检账号",
+    )
+    args = parser.parse_args(argv)
     base = args.base.rstrip("/")
-    print(f"自检目标: {base}\n")
+    mode_label = "  （只读模式）" if args.read_only else ""
+    print(f"自检目标: {base}{mode_label}\n")
 
     client = Client(base)
 
@@ -99,39 +227,84 @@ def main() -> int:
     rooms = body.get("data") if isinstance(body, dict) else None
     check("/api/rooms 返回 200", status == 200, f"status={status}")
     check(
-        "房间数量为 4",
-        isinstance(rooms, list) and len(rooms) == 4,
-        f"n={len(rooms) if rooms else 0}",
+        "房间数量至少 4",
+        isinstance(rooms, list) and len(rooms) >= 4,
+        f"n={len(rooms) if isinstance(rooms, list) else 0}",
     )
     if isinstance(rooms, list) and rooms:
-        names = [r.get("name", "") for r in rooms]
+        names = [r.get("name", "") for r in rooms if isinstance(r, dict)]
         # 这条专门抓中文编码事故：如果服务端把中文存成问号或乱码，这里会失败。
-        check("房间名是正常中文", all(n and "?" not in n for n in names), f"names={names}")
-        check("A101 在列表里", any("A101" in n for n in names))
+        check(
+            "房间名是正常中文",
+            len(names) == len(rooms) and all(n and "?" not in n for n in names),
+            f"names={names}",
+        )
+        check(
+            "房间 id 与名称有效",
+            all(
+                isinstance(r, dict) and isinstance(r.get("id"), int) and bool(r.get("name"))
+                for r in rooms
+            ),
+        )
+    else:
+        check("房间名是正常中文", False, "房间列表为空或格式不对")
+        check("房间 id 与名称有效", False, "房间列表为空或格式不对")
 
-    print("\n3) 注册与登录")
-    student_no = "2024" + str(abs(hash(base)) % 1000000).zfill(6)
-    password = "Check123456"
-    status, body = client.post(
-        "/api/register",
-        {"student_no": student_no, "name": "部署自检", "password": password},
+    print("\n3) 自检账号（确定性学号，可重复运行）")
+    student_no = self_check_student_no(base)
+    account = account_login_or_register(
+        client,
+        student_no,
+        CHECK_PASSWORD,
+        CHECK_NAME,
+        read_only=args.read_only,
     )
-    ok_reg = status in (200, 201)
-    check("注册成功", ok_reg, f"status={status} body={body}")
-    if ok_reg and isinstance(body, dict):
-        got_name = body.get("data", {}).get("name", "")
-        check("中文名往返无损", got_name == "部署自检", f"got={got_name!r}")
+    account_ok = bool(account["ok"])
+    account_detail = (
+        f"action={account['action']} status={account['status']} student_no={student_no}"
+    )
+    if account_ok:
+        check("自检账号可用（登录或注册）", True, account_detail)
+    elif args.read_only:
+        check(
+            "自检账号可用（登录或注册）",
+            False,
+            f"只读模式只登录已有账号、未注册；先完整运行一次即可。{account_detail}",
+        )
+    else:
+        check(
+            "自检账号可用（登录或注册）",
+            False,
+            f"{account_detail} body={account['body']}",
+        )
 
-    status, body = client.get("/api/me")
-    me = body.get("data") if isinstance(body, dict) else None
-    check("/api/me 已登录", status == 200 and isinstance(me, dict), f"status={status}")
-    if isinstance(me, dict):
-        check("me 里学号正确", me.get("student_no") == student_no, f"got={me.get('student_no')}")
-        check("me 里中文名正确", me.get("name") == "部署自检", f"got={me.get('name')!r}")
+    if account_ok:
+        status, body = client.get("/api/me")
+        me = body.get("data") if isinstance(body, dict) else None
+        if account["action"] == "registered" and isinstance(account["body"], dict):
+            got_name = account["body"].get("data", {}).get("name", "")
+        else:
+            got_name = me.get("name", "") if isinstance(me, dict) else ""
+        check("中文名往返无损", got_name == CHECK_NAME, f"got={got_name!r}")
+        check("/api/me 已登录", status == 200 and isinstance(me, dict), f"status={status}")
+        if isinstance(me, dict):
+            check(
+                "me 里学号正确",
+                me.get("student_no") == student_no,
+                f"got={me.get('student_no')}",
+            )
+            check("me 里中文名正确", me.get("name") == CHECK_NAME, f"got={me.get('name')!r}")
+        else:
+            check("me 里学号正确", False, f"body={body}")
+            check("me 里中文名正确", False, f"body={body}")
+    else:
+        for name in ("中文名往返无损", "/api/me 已登录", "me 里学号正确", "me 里中文名正确"):
+            skip(name, "自检账号不可用")
 
     print("\n4) 预约与并发约束")
     day = (date.today() + timedelta(days=1)).isoformat()
-    status, body = client.get(f"/api/availability?room_id=3&day={day}")
+    # 不写死 room_id：管理员可以停用/新增房间，自动挑第一个有空位的房间即可。
+    status, body = client.get(f"/api/availability?day={day}")
     data = body.get("data") if isinstance(body, dict) else None
     check("可用时段接口 200", status == 200, f"status={status}")
     free_slot = None
@@ -145,7 +318,17 @@ def main() -> int:
                 break
     check("找到可预约时段", free_slot is not None, f"slot={free_slot}")
 
-    if free_slot:
+    booking_checks = ("预约成功", "重复预约被拒", "返回预约码", "取消预约成功")
+    if args.read_only:
+        for name in booking_checks:
+            skip(name, "只读模式不创建/取消预约")
+    elif not account_ok:
+        for name in booking_checks:
+            skip(name, "自检账号不可用，无法登录后预约")
+    elif free_slot is None:
+        for name in booking_checks:
+            skip(name, "没有可预约时段")
+    else:
         room_id, period = free_slot
         status, body = client.post(
             "/api/bookings", {"room_id": room_id, "day": day, "period": period}
@@ -169,6 +352,11 @@ def main() -> int:
             if code and booking_id:
                 status3, body3 = client.request("DELETE", f"/api/bookings/{booking_id}")
                 check("取消预约成功", status3 == 200, f"status={status3} body={body3}")
+            else:
+                skip("取消预约成功", "没有拿到预约码或 id，无法取消")
+        else:
+            check("返回预约码", False, f"预约未成功，body={body}")
+            skip("取消预约成功", "预约未成功，无可取消的预约")
 
     print("\n5) 鉴权边界")
     anon = Client(base)
@@ -178,9 +366,13 @@ def main() -> int:
     check("未登录改房间被拒", status in (401, 403), f"status={status}")
 
     print("\n6) 安全头")
-    req = urllib.request.Request(base + "/", headers={"Accept": "text/html"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+    hdrs: dict[str, str] = {}
+    try:
+        req = urllib.request.Request(base + "/", headers={"Accept": "text/html"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"  获取响应头失败: {exc}")
     check(
         "X-Frame-Options",
         hdrs.get("x-frame-options", "").upper() == "DENY",
@@ -188,10 +380,14 @@ def main() -> int:
     )
     check("X-Content-Type-Options", hdrs.get("x-content-type-options", "") == "nosniff")
     check("有 Content-Security-Policy", "content-security-policy" in hdrs)
-    check("强制 HTTPS 跳转可用", base.startswith("https://"))
+    redirect_ok, redirect_detail = probe_https_redirect(base)
+    check("强制 HTTPS 跳转可用", redirect_ok, redirect_detail)
 
     print(f"\n{'=' * 46}")
-    print(f"通过 {_passed} 项，失败 {_failed} 项")
+    summary = f"通过 {_passed} 项，失败 {_failed} 项"
+    if _skipped:
+        summary += f"，跳过 {_skipped} 项"
+    print(summary)
     print(f"{'=' * 46}")
     return 0 if _failed == 0 else 1
 

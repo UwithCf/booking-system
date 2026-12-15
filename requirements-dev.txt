@@ -8,6 +8,14 @@
 
 pytest>=8.0
 
+# 覆盖率插件：README 与 CI 的 --cov 命令依赖它。7.x 支持 Python 3.9+，
+# 覆盖 CI 的 3.10/3.12/3.13 矩阵；7.1.0 已在本机与 pytest 9.2 验证。
+pytest-cov>=7.0,<8
+
+# tools/screenshot.py 通过 Edge DevTools 协议抓 README 截图时需要。
+# 17.x 要求 Python >=3.11；放宽到 <18 让 3.10 的 CI 自动解析到兼容版本。
+websockets>=14,<18
+
 # 固定大版本号：ruff 每次小版本都可能新增规则，不锁版本会出现
 # 「代码一行没改，CI 突然变红」。真需要新规则时再手动升。
 ruff>=0.17,<0.18

@@ -34,7 +34,14 @@ bp = Blueprint("api", __name__)
 
 
 def _json_body() -> dict:
-    return request.get_json(silent=True) or {}
+    """请求体必须是 JSON 对象，否则按空对象处理。
+
+    旧写法 `get_json(silent=True) or {}` 对 JSON 数组/字符串/数字会原样
+    返回真值，随后 `body.get(...)` 抛 AttributeError 变成 500。非法
+    JSON 和空 body 仍然按空对象走各接口自己的字段校验。
+    """
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
 
 
 def _client_ip() -> str | None:
@@ -43,12 +50,13 @@ def _client_ip() -> str | None:
     默认只信 `request.remote_addr`：`X-Forwarded-For` 是客户端随便可写的头，
     直接拿来当节流依据，攻击者每次请求换个值就能绕过 IP 计数。只有站点
     确实部署在**可信反向代理**后（代理会覆盖/追加这个头）时，才由运维
-    显式设 `BOOKING_TRUST_X_FORWARDED_FOR=1` 开启，并取最左侧的原始 IP。
+    显式设 `BOOKING_TRUST_X_FORWARDED_FOR=1` 开启。追加式代理（nginx
+    `$proxy_add_x_forwarded_for`）把真实对端地址放在**最右端**，最左侧
+    是客户端自己发来的、可任意伪造 —— 所以这里只取最右一跳。
     """
     if os.environ.get("BOOKING_TRUST_X_FORWARDED_FOR") == "1":
-        return (request.headers.get("X-Forwarded-For") or "").split(",")[
-            0
-        ].strip() or request.remote_addr
+        forwarded = (request.headers.get("X-Forwarded-For") or "").rsplit(",", 1)[-1].strip()
+        return forwarded or request.remote_addr
     return request.remote_addr
 
 
@@ -148,6 +156,7 @@ def change_password():
         user.id,
         body.get("old_password", ""),
         body.get("new_password", ""),
+        ip=_client_ip(),
     )
     session["tv"] = new_version
     return _ok()

@@ -19,6 +19,28 @@ if str(_ROOT) not in sys.path:
 from app import create_app
 from app.db import connect
 
+_ENV_VARS_TO_CLEAR = (
+    "FLASK_ENV",
+    "FLASK_DEBUG",
+    "BOOKING_SECRET",
+    "BOOKING_DB",
+    "BOOKING_CORS",
+    "BOOKING_COOKIE_SECURE",
+    "BOOKING_TRUST_X_FORWARDED_FOR",
+    "BOOKING_ADMIN_PASSWORD",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_environment(monkeypatch):
+    """每个测试从干净的环境变量开始。
+
+    外部 shell 里的 FLASK_ENV=development 会让「生产环境缺少密钥必须报错」
+    这类测试误判；BOOKING_* 也会把开发库/密钥带进临时库测试。
+    """
+    for name in _ENV_VARS_TO_CLEAR:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture()
 def app(tmp_path):

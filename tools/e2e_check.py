@@ -577,6 +577,48 @@ def _run(db_path: Path, check) -> None:
         st, body = call("POST", f"/api/bookings/{made[1]}/checkin", op=anon2)
         check(st == 401, f"未登录签到 -> {st}")
 
+        print("[24] 前端静态资源")
+        with urllib.request.urlopen(base + "/") as r:
+            html = r.read().decode("utf-8")
+        with urllib.request.urlopen(base + "/static/app.js") as r:
+            js = r.read().decode("utf-8")
+        with urllib.request.urlopen(base + "/static/style.css") as r:
+            css = r.read().decode("utf-8")
+        check(
+            html.count('minlength="8"') >= 2,
+            "注册/改密输入框带 minlength=8",
+        )
+        check(
+            'id="toast"' in html and 'role="status"' in html and 'aria-live="polite"' in html,
+            "toast 带 role/aria-live 语义",
+        )
+        check(
+            'role="tablist"' in html
+            and html.count('role="tab"') >= 2
+            and html.count("aria-selected=") >= 2
+            and 'role="tabpanel"' in html,
+            "登录/注册 tab 带 ARIA 角色与选中状态",
+        )
+        check(
+            "/api/admin/bookings.csv" in js
+            and "window.location.assign" not in js
+            and "Content-Type" in js
+            and "URL.createObjectURL" in js,
+            "CSV 导出使用 fetch + blob 而不是整页导航",
+        )
+        check(
+            "resetClientData" in js and "sessionEpoch" in js,
+            "退出/切换账号会清理客户端数据并丢弃过期响应",
+        )
+        check(
+            "querySeq" in js and "refreshSeq" in js and "closeDayAuto" in js,
+            "查询/刷新防乱序且保留管理员已选停用日期",
+        )
+        check(
+            "flex-wrap: wrap" in css and "overflow-wrap: anywhere" in css,
+            "窄屏顶部栏允许换行且文本可断行",
+        )
+
 
 if __name__ == "__main__":
     sys.exit(main())

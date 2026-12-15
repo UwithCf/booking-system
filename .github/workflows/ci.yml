@@ -32,8 +32,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run tests
-        run: python -m pytest tests/ -q
+      - name: Run tests with coverage
+        run: >-
+          python -m pytest tests/ -q
+          --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=100
 
       # 竞态测试单独跑一遍并强制多轮，因为并发 bug 本身是概率性的：
       # 只跑一次很可能碰巧通过，CI 上看起来绿其实没测到东西。
