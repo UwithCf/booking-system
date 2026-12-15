@@ -29,8 +29,16 @@ import json
 import sys
 import urllib.error
 import urllib.request
-from datetime import date, timedelta
+from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from app import __version__  # noqa: E402
+from app.clock import local_today  # noqa: E402
 
 DEFAULT_BASE = "https://UwithCf.pythonanywhere.com"
 CHECK_NAME = "部署自检"
@@ -216,7 +224,22 @@ def main(argv: list[str] | None = None) -> int:
         isinstance(body, dict) and body.get("database") == "ok",
         f"body={body}",
     )
-    check("版本号存在", isinstance(body, dict) and bool(body.get("version")))
+    health = body if isinstance(body, dict) else {}
+    check(
+        "版本号与仓库一致",
+        health.get("version") == __version__,
+        f"线上={health.get('version')!r} 期望={__version__!r}（线上落后时需 pull + Reload）",
+    )
+    try:
+        server_time = datetime.strptime(health.get("server_time", ""), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        server_time = None
+    check(
+        "服务时间与业务时区可用",
+        server_time is not None
+        and isinstance(health.get("timezone"), str)
+        and health["timezone"].startswith("UTC+"),
+    )
 
     print("\n2) 首页与房间")
     status, body = client.get("/")
@@ -302,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             skip(name, "自检账号不可用")
 
     print("\n4) 预约与并发约束")
-    day = (date.today() + timedelta(days=1)).isoformat()
+    day = (local_today() + timedelta(days=1)).isoformat()
     # 不写死 room_id：管理员可以停用/新增房间，自动挑第一个有空位的房间即可。
     status, body = client.get(f"/api/availability?day={day}")
     data = body.get("data") if isinstance(body, dict) else None

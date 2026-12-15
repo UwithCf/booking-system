@@ -14,15 +14,16 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import timedelta
 
+from app.clock import local_today
 from app.db import connect
 
 from .conftest import register_user
 
 
 def _future_day(offset: int = 1) -> str:
-    return (date.today() + timedelta(days=offset)).isoformat()
+    return (local_today() + timedelta(days=offset)).isoformat()
 
 
 def test_no_oversell_capacity_1(app, room):

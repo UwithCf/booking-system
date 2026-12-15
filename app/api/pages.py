@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from flask import Blueprint, jsonify, render_template
 
+from .. import __version__
+from ..clock import local_now, tz_offset_label
+
 bp = Blueprint("pages", __name__)
 
 
@@ -35,7 +38,9 @@ def health():
     payload = {
         "ok": room_ok,
         "service": "booking",
-        "version": "1.0.0",
+        "version": __version__,
         "database": "ok" if room_ok else "unavailable",
+        "server_time": local_now().strftime("%Y-%m-%d %H:%M:%S"),
+        "timezone": f"UTC{tz_offset_label()}",
     }
     return jsonify(payload), (200 if room_ok else 503)

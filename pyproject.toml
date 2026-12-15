@@ -1,8 +1,7 @@
 [tool.ruff]
-# 显式声明目标版本：不写的话 ruff 会按最新的 Python 规则集检查，
-# 而我们要跑在 Python 3.10（服务器常见版本）上，用了 3.11+ 才有的
-# 语法在本地和 CI 都可能误报或漏报。
-target-version = "py310"
+# 显式声明目标版本：不写的话 ruff 会按最新的 Python 规则集检查。
+# Python 3.10 已于 2026-10-01 EOL，本项目要求 3.12+（本地、CI 与 PythonAnywhere 一致）。
+target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]

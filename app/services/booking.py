@@ -49,6 +49,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from ..clock import local_now, local_today, now_text
 from ..db import transaction
 
 # ---------------------------------------------------------------------------
@@ -112,10 +113,10 @@ class BookingResult:
 
 
 def _today() -> date:
-    return date.today()
+    return local_today()
 
 
-def _now_text() -> str:
+def _now_text(moment: datetime | None = None) -> str:
     """当前时刻的本地时间字符串，格式与 SQLite 的 `datetime('now')` 一致。
 
     为什么不能直接用 SQL 里的 `datetime('now')`：那是 **UTC**，而
@@ -123,7 +124,7 @@ def _now_text() -> str:
     所以 `created_at` / `closed_at` / `checked_in_at` 一律由 Python 写，
     语义只有一种。
     """
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_text(moment)
 
 
 # ---------------------------------------------------------------------------
@@ -253,14 +254,14 @@ def _parse_day(day: str) -> date:
         raise BookingError("bad_day", "日期格式必须是 YYYY-MM-DD") from None
 
 
-def validate_day(day: str, *, max_advance: int | None = None) -> date:
+def validate_day(day: str, *, max_advance: int | None = None, today: date | None = None) -> date:
     """校验日期是否落在允许预约的窗口内。
 
     `max_advance` 由调用方从 `setting` 读出后传入；不传就用默认值，
     这样纯函数式的调用（比如单元测试）不需要连库。
     """
     parsed = _parse_day(day)
-    today = _today()
+    today = _today() if today is None else today
     limit = DEFAULT_MAX_ADVANCE_DAYS if max_advance is None else max_advance
     if parsed < today:
         raise BookingError("past_day", "不能预约过去的日期")
@@ -287,8 +288,8 @@ def book(
 
     失败时抛 `BookingError`，由 API 层转成 4xx。成功返回 `BookingResult`。
     """
-    now = now or datetime.now()
-    validate_day(day, max_advance=max_advance_days(conn))
+    now = now or local_now()
+    validate_day(day, max_advance=max_advance_days(conn), today=now.date())
 
     # 过去或正在进行中的时段不允许预约。用 now 而不是 date.today()，
     # 这样测试可以注入固定时间。
@@ -331,7 +332,7 @@ def book(
                     (code, user_id, slot_id, room_id, day, period, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (code, user_id, slot["id"], room_id, day, period, _now_text()),
+                (code, user_id, slot["id"], room_id, day, period, _now_text(now)),
             )
         except sqlite3.IntegrityError:
             # 唯一索引 uq_booking_user_slot_active 拦住了「同一时段两个房间」。
@@ -390,7 +391,7 @@ def cancel(
     用户仍可以改成签到，超过宽限期则由定时任务自动释放，任何时刻都有
     一条出路，不会出现「既不能取消也不能签到，只能干等」的状态。
     """
-    now = now or datetime.now()
+    now = now or local_now()
     with transaction(conn):
         row = conn.execute(
             "SELECT id, code, slot_id, day, period, status FROM booking "
@@ -413,7 +414,7 @@ def cancel(
         conn.execute(
             "UPDATE booking SET status = 'cancelled', closed_at = ?, "
             "close_reason = 'user_cancelled' WHERE id = ?",
-            (_now_text(), row["id"]),
+            (_now_text(now), row["id"]),
         )
         conn.execute(
             "UPDATE slot SET booked_count = booked_count - 1 WHERE id = ? AND booked_count > 0",
@@ -462,7 +463,7 @@ def release_expired(
     都没动，就再也分不清是没问题还是有 bug。
     """
 
-    now = now or datetime.now()
+    now = now or local_now()
     grace = hold_minutes(conn) if grace_minutes is None else grace_minutes
 
     # 先粗筛：只取「日期不晚于今天」的待签到预约。明天的预约永远不该
@@ -490,7 +491,7 @@ def release_expired(
     if not expired:
         return 0
 
-    stamp = _now_text()
+    stamp = _now_text(now)
     released = 0
     with transaction(conn):
         for row in expired:
@@ -520,7 +521,7 @@ def complete_finished(conn: sqlite3.Connection, *, now: datetime | None = None) 
 
     这里只改状态并归还名额，不删除记录 —— 历史签到记录是有价值的。
     """
-    now = now or datetime.now()
+    now = now or local_now()
     rows = conn.execute(
         """
         SELECT id, slot_id, day, period FROM booking
@@ -543,7 +544,7 @@ def complete_finished(conn: sqlite3.Connection, *, now: datetime | None = None) 
     if not finished:
         return 0
 
-    stamp = _now_text()
+    stamp = _now_text(now)
     completed = 0
     with transaction(conn):
         for row in finished:
@@ -579,7 +580,7 @@ def check_in(
     上界刻意等于 `release_expired` 的释放判据，两边读同一个 `setting`。
     这样不会出现「已经不能签到但预约还显示有效」的 15 分钟死区。
     """
-    now = now or datetime.now()
+    now = now or local_now()
     grace = hold_minutes(conn)
     with transaction(conn):
         row = conn.execute(
@@ -609,7 +610,7 @@ def check_in(
 
         conn.execute(
             "UPDATE booking SET checked_in_at = ? WHERE id = ?",
-            (_now_text(), row["id"]),
+            (_now_text(now), row["id"]),
         )
         return row["code"]
 
@@ -758,6 +759,7 @@ def availability(conn: sqlite3.Connection, day: str, user_id: int | None = None)
         "SELECT id, name, building, capacity, kind, open_period, close_period "
         "FROM room WHERE active = 1 ORDER BY kind, name"
     ).fetchall()
+    now = local_now()
 
     # 一次取回当天全部房间的时段行，按 room_id 归组。
     grouped: dict[int, dict[int, tuple[int, int]]] = {}
@@ -785,6 +787,7 @@ def availability(conn: sqlite3.Connection, day: str, user_id: int | None = None)
                     "closed": bool(closed),
                     "full": booked >= room["capacity"],
                     "mine": (room["id"], period) in mine,
+                    "started": _slot_start(day, period) <= now,
                 }
             )
         result.append(

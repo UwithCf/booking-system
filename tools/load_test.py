@@ -24,7 +24,14 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import timedelta
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from app.clock import local_today  # noqa: E402
 
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 # 学号格式约束（见 app/services/auth.py）：4-12 位字母数字。
@@ -236,7 +243,7 @@ def main() -> int:
     args = parser.parse_args()
 
     base = args.base.rstrip("/")
-    day = (date.today() + timedelta(days=1)).isoformat()
+    day = (local_today() + timedelta(days=1)).isoformat()
 
     period = args.period
     try:

@@ -14,11 +14,12 @@ import csv
 import io
 import os
 import sqlite3
-from datetime import date, timedelta
+from datetime import timedelta
 from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request, session
 
+from ..clock import local_today
 from ..db import get_db
 from ..services import auth as auth_svc
 from ..services import booking as booking_svc
@@ -182,7 +183,7 @@ def rooms():
 
 @bp.get("/availability")
 def availability():
-    day = request.args.get("day") or date.today().isoformat()
+    day = request.args.get("day") or local_today().isoformat()
     # 这个接口是公开的（未登录也能看有哪些位置），所以不套 login_required，
     # 但登录了就要带上 user_id 让服务端标出「已约」格子。
     user = current_user()
@@ -200,12 +201,12 @@ def days():
 
     天数由 `setting.max_advance_days` 决定，管理端改完刷新页面就生效。
     """
-    today = date.today()
+    today = local_today()
     limit = booking_svc.max_advance_days(get_db())
     out = []
     for offset in range(limit + 1):
         d = today + timedelta(days=offset)
-        out.append({"day": d.isoformat(), "label": f"{d.month}月{d.day}日"})
+        out.append({"day": d.isoformat(), "label": f"{d.year}年{d.month}月{d.day}日"})
     return _ok(out)
 
 
@@ -471,7 +472,7 @@ def set_room_active(room_id: int):
                  WHERE b.room_id = ? AND b.status = 'confirmed'
                    AND b.day >= ?
                 """,
-                (room_id, date.today().isoformat()),
+                (room_id, local_today().isoformat()),
             ).fetchone()[0]
     return _ok({"active": active, "affected": affected})
 
@@ -500,20 +501,24 @@ def release_expired():
 @admin_required
 def stats():
     db = get_db()
+    today = local_today().isoformat()
     row = db.execute(
         """
         SELECT
-          (SELECT COUNT(*) FROM booking WHERE status = 'confirmed') AS active_bookings,
+          (SELECT COUNT(*) FROM booking WHERE status = 'confirmed' AND day >= ?)
+            AS active_bookings,
           (SELECT COUNT(*) FROM booking) AS total_bookings,
           (SELECT COUNT(*) FROM "user") AS users,
           (SELECT COUNT(*) FROM room WHERE active = 1) AS rooms,
           (SELECT COUNT(*) FROM booking WHERE status = 'completed') AS completed_bookings,
           (SELECT COUNT(*) FROM booking WHERE status = 'released') AS released_bookings
-        """
+        """,
+        (today,),
     ).fetchone()
     data = dict(row)
-    # 统计口径要能自己解释：`active_bookings` 只算 confirmed，把已完成和
-    # 已释放的也列出来，管理员才不会觉得「总数怎么和有效数对不上」。
+    # 统计口径要能自己解释：`active_bookings` 只算今天及以后仍 confirmed 的预约，
+    # 昨天确认但还没来得及被定时任务释放的记录不算“有效”；已取消/已完成/已释放
+    # 分别列出来，管理员才不会觉得「总数怎么和有效数对不上」。
     data["settings"] = booking_svc.current_settings(db)
     return _ok(data)
 
@@ -607,7 +612,7 @@ def export_bookings_csv():
 
     # BOM 必须写在最前面，且必须是 unicode 字符串（Flask 会按 UTF-8 编码）。
     payload = "\ufeff" + buffer.getvalue()
-    stamp = date.today().strftime("%Y%m%d")
+    stamp = local_today().strftime("%Y%m%d")
     ascii_name = f"bookings-{stamp}.csv"
     utf8_name = f"预约记录-{stamp}.csv"
     disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"

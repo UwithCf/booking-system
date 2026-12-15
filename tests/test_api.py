@@ -6,11 +6,13 @@ from datetime import date, time, timedelta
 
 import pytest
 
+from app.clock import local_now, local_today
+
 from .conftest import register_user
 
 
 def _future(offset: int = 1) -> str:
-    return (date.today() + timedelta(days=offset)).isoformat()
+    return (local_today() + timedelta(days=offset)).isoformat()
 
 
 # ---------------------------------------------------------------- 响应格式
@@ -280,7 +282,7 @@ def test_book_and_cancel(user, room):
 
 
 def test_cannot_book_past_day(user, room):
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (local_today() - timedelta(days=1)).isoformat()
     resp = user["client"].post(
         "/api/bookings", json={"room_id": room, "day": yesterday, "period": 10}
     )
@@ -289,7 +291,7 @@ def test_cannot_book_past_day(user, room):
 
 
 def test_cannot_book_too_far(user, room):
-    far = (date.today() + timedelta(days=30)).isoformat()
+    far = (local_today() + timedelta(days=30)).isoformat()
     resp = user["client"].post("/api/bookings", json={"room_id": room, "day": far, "period": 10})
     assert resp.status_code == 400
     assert resp.get_json()["code"] == "too_far"
@@ -664,7 +666,6 @@ def _finished_booking(
     直接写库而不是走接口：接口不允许约过去的日子，而「已结束的时段」
     本来就只可能通过时间流逝产生，测试里只能自己造。
     """
-    from datetime import datetime
 
     conn.execute(
         "INSERT OR IGNORE INTO slot (room_id, day, period, booked_count) VALUES (?, ?, ?, 0)",
@@ -675,7 +676,7 @@ def _finished_booking(
         (room_id, day, period),
     ).fetchone()["id"]
     conn.execute("UPDATE slot SET booked_count = booked_count + 1 WHERE id = ?", (slot_id,))
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stamp = local_now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
         "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, "
         "status, checked_in_at) VALUES (?, ?, ?, ?, ?, ?, 'confirmed', ?)",
@@ -692,7 +693,7 @@ def test_complete_finished_closes_checked_in_booking(app, conn, room):
     """
     from app.services import booking as booking_svc
 
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (local_today() - timedelta(days=1)).isoformat()
     uid = _any_user(app, conn)
     with conn:
         booking_id = _finished_booking(conn, room, yesterday, 23, uid)
@@ -729,7 +730,7 @@ def test_complete_finished_closes_checked_in_booking(app, conn, room):
 def test_complete_finished_is_idempotent(app, conn, room):
     from app.services import booking as booking_svc
 
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (local_today() - timedelta(days=1)).isoformat()
     with conn:
         _finished_booking(conn, room, yesterday, 23, _any_user(app, conn))
 
@@ -748,7 +749,7 @@ def test_complete_finished_leaves_unchecked_booking_alone(app, conn, room):
     with conn:
         conn.execute(
             "UPDATE booking SET day = ?, period = 22 WHERE id = ?",
-            ((date.today() - timedelta(days=1)).isoformat(), created["id"]),
+            ((local_today() - timedelta(days=1)).isoformat(), created["id"]),
         )
 
     assert booking_svc.complete_finished(conn) == 0
@@ -783,11 +784,10 @@ def test_complete_finished_before_slot_end_does_nothing(app, conn, room):
 
 def test_release_and_complete_are_disjoint(app, conn, room):
     """两个定时任务的判据必须互补：同一条预约不能被两边同时处理。"""
-    from datetime import datetime
 
     from app.services import booking as booking_svc
 
-    now = datetime.now()
+    now = local_now()
 
     # 已签到且未结束（当前整点时段）→ 谁都不该动
     with conn:
@@ -807,7 +807,7 @@ def test_release_and_complete_are_disjoint(app, conn, room):
     with conn:
         conn.execute(
             "UPDATE booking SET day = ?, period = 8 WHERE id = ?",
-            ((date.today() - timedelta(days=1)).isoformat(), missed["id"]),
+            ((local_today() - timedelta(days=1)).isoformat(), missed["id"]),
         )
     # 取「当前整点时段刚开始」作为观测时刻，而不是写死 12:00：上面那条已签到的
     # 预约落在 now.hour 那一档，如果写死中午，凌晨跑测试时它早就结束了，
@@ -1267,7 +1267,7 @@ def test_settings_change_takes_effect_immediately(app, conn, room):
     # limit=2 表示「今天 + 之后 2 天」共 3 个可选日期。
     days = c.get("/api/days").get_json()["data"]
     assert len(days) == 3
-    assert days[0]["day"] == date.today().isoformat()
+    assert days[0]["day"] == local_today().isoformat()
     assert days[-1]["day"] == _future(2)
 
 
@@ -1388,7 +1388,7 @@ def test_cancel_too_late_is_409_not_500(app, conn, room):
     with conn:
         conn.execute(
             "UPDATE booking SET day = ?, period = 0 WHERE id = ?",
-            (date.today().isoformat(), created["id"]),
+            (local_today().isoformat(), created["id"]),
         )
 
     resp = c.delete(f"/api/bookings/{created['id']}")
@@ -1796,14 +1796,13 @@ def test_admin_release_endpoint_also_purges_attempts(app, conn, room):
     按钮验证「清理是否生效」时看到表还在长，会以为功能坏了 —— 而真正的
     原因只是两条路径做的事不一样。这条测试盯住两边的一致性。
     """
-    from datetime import datetime
     from datetime import timedelta as td
 
     admin = _make_admin(app, conn)
     admin.post("/api/bookings", json={"room_id": room, "day": _future(1), "period": 9})
 
     # 造 2 条陈旧的失败记录（时间推到窗口之外）
-    stale = datetime.now() - td(hours=5)
+    stale = local_now() - td(hours=5)
     with conn:
         conn.executemany(
             "INSERT INTO login_attempt (student_no, at) VALUES (?, ?)",

@@ -54,6 +54,7 @@ from datetime import datetime, timedelta
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from ..clock import local_now
 from ..db import transaction
 
 # 同一学号在窗口期内允许的失败次数。阈值取 5：正常人手滑两三次不会撞上，
@@ -123,7 +124,7 @@ def _clean_student_no(student_no: str) -> str:
 
 
 def _now() -> datetime:
-    return datetime.now()
+    return local_now()
 
 
 def _stamp(moment: datetime) -> str:

@@ -249,7 +249,7 @@ function renderGrid() {
       btn.append(el('span', 'state', stateText));
       // 已约的格子同样禁用：点击事件上面根本没绑，不禁用只是让它看起来
       // 能按，按下去没反应反而更像 bug。
-      btn.disabled = slot.closed || slot.full || slot.mine;
+            btn.disabled = slot.closed || slot.full || slot.mine || slot.started;
       slots.append(btn);
     }
     row.append(slots);

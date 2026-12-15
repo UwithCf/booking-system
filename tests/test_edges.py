@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from flask import abort
 
 from app import create_app
 from app import factory as factory_module
+from app.clock import local_now, local_today
 from app.db import connect
 from app.services import auth as auth_svc
 from app.services import booking as booking_svc
@@ -169,7 +170,7 @@ def test_release_expired_skips_row_already_changed(app, conn, room):
     （`RAISE(IGNORE)` 会让这一行不参与更新，rowcount 即为 0）。
     """
     uid = _user(conn)
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (local_today() - timedelta(days=1)).isoformat()
     with conn:
         cur = conn.execute(
             "INSERT INTO slot (room_id, day, period, booked_count) VALUES (?, ?, 8, 1)",
@@ -188,7 +189,7 @@ def test_release_expired_skips_row_already_changed(app, conn, room):
             f"BEGIN SELECT RAISE(IGNORE); END"
         )
 
-    assert booking_svc.release_expired(conn, now=datetime.now()) == 0
+    assert booking_svc.release_expired(conn, now=local_now()) == 0
     # 关键：名额没被多扣一次
     assert (
         conn.execute("SELECT booked_count FROM slot WHERE id = ?", (slot_id,)).fetchone()[
@@ -205,7 +206,7 @@ def test_release_expired_skips_row_already_changed(app, conn, room):
 def test_complete_finished_skips_row_already_changed(app, conn, room):
     """同 `release_expired`：并发下收尾命中 0 行时不能重复归还名额。"""
     uid = _user(conn)
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (local_today() - timedelta(days=1)).isoformat()
     with conn:
         cur = conn.execute(
             "INSERT INTO slot (room_id, day, period, booked_count) VALUES (?, ?, 8, 1)",
@@ -215,7 +216,7 @@ def test_complete_finished_skips_row_already_changed(app, conn, room):
         cur = conn.execute(
             "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, status, "
             "checked_in_at) VALUES ('RACE02', ?, ?, ?, ?, 8, 'confirmed', ?)",
-            (uid, slot_id, room, yesterday, datetime.now().isoformat(sep=" ")),
+            (uid, slot_id, room, yesterday, local_now().isoformat(sep=" ")),
         )
         booking_id = cur.lastrowid
         conn.execute(
@@ -224,7 +225,7 @@ def test_complete_finished_skips_row_already_changed(app, conn, room):
             f"BEGIN SELECT RAISE(IGNORE); END"
         )
 
-    assert booking_svc.complete_finished(conn, now=datetime.now()) == 0
+    assert booking_svc.complete_finished(conn, now=local_now()) == 0
     assert (
         conn.execute("SELECT booked_count FROM slot WHERE id = ?", (slot_id,)).fetchone()[
             "booked_count"
@@ -244,13 +245,13 @@ def test_unique_code_gives_up_after_ten_collisions(conn, room):
     with conn:
         cur = conn.execute(
             "INSERT INTO slot (room_id, day, period) VALUES (?, ?, 8)",
-            (room, date.today().isoformat()),
+            (room, local_today().isoformat()),
         )
         slot_id = cur.lastrowid
         conn.execute(
             "INSERT INTO booking (code, user_id, slot_id, room_id, day, period, status) "
             "VALUES ('AAAAAA', ?, ?, ?, ?, 8, 'cancelled')",
-            (uid, slot_id, room, date.today().isoformat()),
+            (uid, slot_id, room, local_today().isoformat()),
         )
 
     original = booking_svc.secrets.choice
@@ -270,7 +271,7 @@ def test_book_rejects_period_already_started(conn, room):
     ≥ 目标时段」时才通过，白天和晚上的结果不一样。
     """
     uid = _user(conn)
-    today = date.today()
+    today = local_today()
     with pytest.raises(BookingError) as exc:
         booking_svc.book(
             conn,

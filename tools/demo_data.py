@@ -18,13 +18,15 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from app.clock import local_now, local_today, now_text  # noqa: E402
 from app.db import connect, init_db  # noqa: E402
 from app.services import booking as booking_svc  # noqa: E402
 from app.services.auth import register  # noqa: E402
 from scripts.seed import ROOMS  # noqa: E402
 
 # 仅用于本地演示库：每次运行都会先删库重建，跟线上初始化用的
-# scripts/seed.py 没有任何关系。生产环境不存在这个口令。
+# scripts/seed.py 没有任何关系。这些是公开的演示口令（README 与截图脚本依赖），
+# 绝不要把 demo 库上传到公网或当作线上数据库使用。
 DEMO_ADMIN_PASSWORD = "DemoAdmin2026!"
 
 STUDENTS = [
@@ -84,11 +86,11 @@ def main() -> int:
             r["student_no"]: r["id"] for r in conn.execute('SELECT id, student_no FROM "user"')
         }
         rooms = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM room")}
-        days = [(date.today() + timedelta(days=i)).isoformat() for i in range(2)]
+        days = [(local_today() + timedelta(days=i)).isoformat() for i in range(2)]
 
         # 只在「还没开始」的时段里造数据。今天的早班时段此刻已经过去了，
         # 服务层会以 past_period 拒绝——直接按现在的时间过滤，比事后补救干净。
-        now = datetime.now()
+        now = local_now()
         candidates = []
         for room in conn.execute("SELECT * FROM room WHERE active = 1 ORDER BY kind, name"):
             for day in days:
@@ -108,23 +110,31 @@ def main() -> int:
             except booking_svc.BookingError as exc:
                 print(f"  跳过 {no} {room_name} {day} {period}: {exc.code}")
 
-        # 造一个已签到 + 一个已取消，让状态色块都出现
+        # 造一个已取消的记录；若最早/最晚预约已开始，再补一条签到记录，让状态色块都出现。
         first = conn.execute(
             "SELECT id FROM booking WHERE status = 'confirmed' ORDER BY id LIMIT 1"
         ).fetchone()
         if first:
             conn.execute(
-                "UPDATE booking SET status = 'cancelled', close_reason = 'user_cancel' WHERE id = ?",
+                "UPDATE booking SET status = 'cancelled', close_reason = 'user_cancelled' "
+                "WHERE id = ?",
                 (first["id"],),
             )
+        # 只给已经开始的预约写签到时间；候选时段全是未来时段，直接写会造出
+        # 「未到时间就签到」的不合法状态。当前时间没有进行中的演示时段时跳过。
         second = conn.execute(
-            "SELECT id FROM booking WHERE status = 'confirmed' ORDER BY id DESC LIMIT 1"
+            "SELECT id, day, period FROM booking WHERE status = 'confirmed' "
+            "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         if second:
-            conn.execute(
-                "UPDATE booking SET checked_in_at = datetime('now', 'localtime') WHERE id = ?",
-                (second["id"],),
+            start = datetime.combine(date.fromisoformat(second["day"]), time()) + timedelta(
+                hours=second["period"]
             )
+            if start <= now:
+                conn.execute(
+                    "UPDATE booking SET checked_in_at = ? WHERE id = ?",
+                    (now_text(now), second["id"]),
+                )
 
         total = conn.execute("SELECT COUNT(*) c FROM booking").fetchone()["c"]
         print(f"演示库已生成: {db_path}")

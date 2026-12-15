@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
 from app import create_app
 from app.api.routes import _client_ip
+from app.clock import local_now
 from app.db import connect, init_db
 from app.services import auth as auth_svc
 from app.services.auth import MAX_FAILED_ATTEMPTS, MAX_FAILED_ATTEMPTS_PER_IP, AuthError
@@ -206,7 +207,7 @@ def test_legacy_default_password_cannot_be_reused(conn):
 
 def test_ip_dimension_blocks_after_threshold(conn):
     user = auth_svc.register(conn, "2021001", "张三", "password123")
-    now = datetime.now()
+    now = local_now()
     # 20 次失败来自同一个 IP，但学号各不相同 —— 学号维度每次都只有 1 次，
     # 只有 IP 维度能挡住这种「换学号爆破」。
     for i in range(MAX_FAILED_ATTEMPTS_PER_IP):
@@ -224,7 +225,7 @@ def test_ip_dimension_blocks_after_threshold(conn):
 
 def test_ip_dimension_below_threshold_allows_login(conn):
     user = auth_svc.register(conn, "2021001", "张三", "password123")
-    now = datetime.now()
+    now = local_now()
     for i in range(MAX_FAILED_ATTEMPTS_PER_IP - 1):
         auth_svc._record_failure(conn, f"9{i:06d}", now, "10.0.0.1")
     ok = auth_svc.authenticate(conn, user.student_no, "password123", now=now, ip="10.0.0.1")
@@ -233,7 +234,7 @@ def test_ip_dimension_below_threshold_allows_login(conn):
 
 def test_student_dimension_still_blocks(conn):
     user = auth_svc.register(conn, "2021001", "张三", "password123")
-    now = datetime.now()
+    now = local_now()
     for _ in range(5):
         auth_svc._record_failure(conn, user.student_no, now, "10.0.0.1")
     with pytest.raises(AuthError) as exc:
@@ -244,7 +245,7 @@ def test_student_dimension_still_blocks(conn):
 
 def test_ip_failures_outside_window_are_ignored(conn):
     user = auth_svc.register(conn, "2021001", "张三", "password123")
-    now = datetime.now()
+    now = local_now()
     stale = now - timedelta(minutes=16)
     for i in range(MAX_FAILED_ATTEMPTS_PER_IP):
         auth_svc._record_failure(conn, f"9{i:06d}", stale, "10.0.0.1")
@@ -270,7 +271,7 @@ def test_successful_login_does_not_reset_ip_counter(client, conn):
     _register(client, "2021001")
     conn.execute(
         "INSERT INTO login_attempt (student_no, ip, at) VALUES (?, ?, ?)",
-        ("999999", "10.0.0.7", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("999999", "10.0.0.7", local_now().strftime("%Y-%m-%d %H:%M:%S")),
     )
     conn.commit()
     resp = client.post(

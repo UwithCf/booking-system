@@ -5,6 +5,46 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+时效性与部署一致性收口版本：业务时间不再依赖服务器系统时区，健康检查暴露真实版本与业务时钟，
+部署自检可直接发现“线上版本落后/时区漂移”。
+
+### 时区与时钟
+
+- **统一业务时钟 `app/clock.py`**：day / period / 时间戳按业务时区墙上时间解释，默认固定
+  `+08:00`（`BOOKING_TZ_OFFSET` 可覆盖，格式 `+HH:MM`），不依赖系统时区与 tzdata；
+  解决 PythonAnywhere 默认 UTC 时北京时间 00:00–08:00 期间“今天”、可预约日期、统计、
+  节流窗口整体错 8 小时的问题。非法偏移启动即报错，不静默回退。
+- **全站替换服务器时钟**：`booking` 服务的时间戳/日期、`auth` 的锁定时钟、API 的
+  availability/days/CSV 时间列、演示数据/压测/自检/端到端脚本全部改用业务时钟；
+  `validate_day` 支持注入 `today`，便于边界测试。
+- **健康检查字段**：`/health` 新增 `server_time`（业务时区墙上时间）与 `timezone`
+  （如 `UTC+08:00`），并读取包级 `__version__`。
+
+### 版本与文档
+
+- **单一版本来源**：`app/__init__.py` 的 `__version__ = "1.1.0"`，`/health` 不再硬编码旧版本；
+  `tools/pa_check.py` 的版本项改为与仓库版本比对（线上落后即 FAIL），并校验服务时间/时区字段。
+- **文档对齐**：修正 `docs/DEPLOY.md` 中 `X-Forwarded-For` 的取值说明（只取最右侧一段，
+  不是最左侧），补充 `BOOKING_TZ_OFFSET` 环境变量与部署复核日期；`docs/API.md` 补改密
+  429 `too_many_attempts` 与新版 `/health` 示例；README 修订依赖与时效性措辞；
+  `tools/repo_meta.py` 用法说明去掉不存在的 `--check`。
+- **平台与工具链对齐（2026-12-15 复核）**：Python 最低要求统一为 3.12（3.10 已停止安全支持），
+  CI 矩阵改为 3.12/3.13/3.14，`actions/checkout@v7`、`actions/setup-python@v7`；测试依赖
+  `pytest>=9`、`pytest-cov>=7.1`、`websockets>=17.4`；部署文档修正 PythonAnywhere 证书到期日
+  与免费 Web App 闲置一个月续期机制，更新 Render/Railway/Koyeb/Fly 免费额度与绑卡说明，
+  并注明仓库版本与线上 `/health` 版本是否一致的复核方法。
+- **演示数据防误用**：`tools/demo_data.py` 生成的账号改用公开演示口令并输出“仅限本地演示、
+  严禁当线上库”警告；取消原因改为 `user_cancelled`；`checked_in_at` 只为已开始场次写入。
+  `/api/days` 的日期标签补年份（跨年不再歧义）。
+
+### 验证
+
+- `pytest tests/ -q --cov=app --cov-branch --cov-fail-under=100`：**228 passed**，覆盖率 100%。
+- `python tools/e2e_check.py`：**88 passed, 0 failed**。
+- `ruff check .`、`ruff format --check .` 通过。
+
 ## [1.0.2] - 2026-12-15
 
 发布后深度审计的收口版本：补齐数据一致性、认证边界、前端状态隔离、部署脚本与测试/CI 问题。

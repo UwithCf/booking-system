@@ -4,7 +4,7 @@
 默认值在多个仓库之间是各自独立的，所以这里用一张表统一维护。
 
 用法：
-    python tools/repo_meta.py --check     # 只看当前值
+    python tools/repo_meta.py             # 只看当前值（默认只读）
     python tools/repo_meta.py --apply     # 写入并复核
 """
 

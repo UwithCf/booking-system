@@ -28,13 +28,15 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import date, timedelta
+from datetime import timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+
+from app.clock import local_today  # noqa: E402
 
 # seed.py 不再写死 admin12345：e2e 用环境变量指定一个已知初始密码，
 # 登录后立即改掉，才能验证真实的「首次登录强制改密」路径。
@@ -191,7 +193,7 @@ def _run(db_path: Path, check) -> None:
 
         print("[3] 造 6 条预约用于分页")
         made = []
-        day = (date.today() + timedelta(days=1)).isoformat()
+        day = (local_today() + timedelta(days=1)).isoformat()
         for period in range(8, 14):
             st, body = call(
                 "POST",
@@ -238,7 +240,7 @@ def _run(db_path: Path, check) -> None:
         check(all(r["id"] != room["id"] for r in body["data"]), "对外列表已排除")
 
         print("[7] 停用后不能新预约")
-        day = (date.today() + timedelta(days=2)).isoformat()
+        day = (local_today() + timedelta(days=2)).isoformat()
         st, body = call(
             "POST",
             "/api/bookings",
@@ -346,7 +348,7 @@ def _run(db_path: Path, check) -> None:
         # `kind, name` 排序后的第一个，可能是实验楼那种 08:00-18:00 的
         # 房间（10 个时段），写死 14 会让这条检查假失败。
         expected_slots = room["close_period"] - room["open_period"]
-        close_day = (date.today() + timedelta(days=3)).isoformat()
+        close_day = (local_today() + timedelta(days=3)).isoformat()
         st, body = call(
             "POST",
             "/api/admin/slots/close",
@@ -410,7 +412,7 @@ def _run(db_path: Path, check) -> None:
             "/api/bookings",
             {
                 "room_id": room["id"],
-                "day": (date.today() + timedelta(days=5)).isoformat(),
+                "day": (local_today() + timedelta(days=5)).isoformat(),
                 "period": 11,
             },
         )

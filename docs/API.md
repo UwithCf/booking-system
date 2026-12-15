@@ -113,7 +113,8 @@
 改密码会让**其它设备**上的会话立即失效（`user.token_version` +1，cookie
 里的版本号对不上就作废）。当前这台设备会拿到新版本号，不会被自己踢下线。
 
-失败：`old_password_wrong`(400)、`weak_password`(400)。
+失败：`old_password_wrong`(400)、`weak_password`(400)、`too_many_attempts`(429；
+旧密码连续错误 5 次后进入节流)。
 
 ### `user` 对象
 
@@ -151,7 +152,7 @@
     "capacity": 30,
     "slots": [
       {"period": 8, "label": "08:00-09:00", "booked": 4, "capacity": 30,
-       "closed": false, "full": false, "mine": false}
+       "closed": false, "full": false, "mine": false, "started": false}
     ]}
  ]}
 ```
@@ -164,6 +165,10 @@
 手里只有当前页，第 2 页的预约会被错标成「可约」，用户点下去就是重复预约
 失败。
 
+`started` 由服务端按业务时区判断该时段是否已经开始；前端据此禁用按钮，
+避免用户点了之后才从接口拿到 `past_period`。今天的时段会随时间变化，
+不要用浏览器本地时钟判断。
+
 这个接口是热路径，`slot` 用**一条** SQL 全部取回再按房间分组，不是在房间
 循环里逐个查——9 个房间就是 10 次往返。
 
@@ -173,8 +178,11 @@
 `data` 直接是数组：
 
 ```json
-[{"day": "2026-03-05", "label": "3月5日"}, ...]
+[{"day": "2026-03-05", "label": "2026年3月5日"}, ...]
 ```
+
+`label` 带年份，跨年时可预约日期不会和今年的日期混淆（真正的日期判断
+仍以 `day` 的 ISO 字段为准）。
 
 ---
 
@@ -366,8 +374,9 @@ UPDATE slot SET booked_count = booked_count + 1
                          "hold_minutes": {"min": 5, "max": 240}}}}
 ```
 
-口径写清楚了才好解释：`active_bookings` 只算 `confirmed`，把已完成和已
-释放的也列出来，管理员才不会觉得「总数怎么和有效数对不上」。
+口径写清楚了才好解释：`active_bookings` 只算**今天及以后**仍为 `confirmed`
+的预约（昨天已确认但尚未被定时任务释放的记录不算有效）；已完成、已释放、
+已取消是各自独立的状态，管理员才不会觉得「总数怎么和有效数对不上」。
 `total_bookings = confirmed + cancelled + released + completed`。
 
 ### `GET /api/admin/bookings`
@@ -413,8 +422,13 @@ UPDATE slot SET booked_count = booked_count + 1
 活着但用不了」。
 
 ```json
-{"ok": true, "service": "booking", "version": "1.0.0", "database": "ok"}
+{"ok": true, "service": "booking", "version": "1.1.0", "database": "ok",
+ "server_time": "2026-12-15 22:00:00", "timezone": "UTC+08:00"}
 ```
+
+`version` 取自仓库 `app/__init__.py`（示例值仅示意，以实际发布为准）；`server_time` 是
+业务时区墙上时间（默认 `+08:00`，可用 `BOOKING_TZ_OFFSET` 覆盖），`timezone` 为对应偏移。
+部署自检 `tools/pa_check.py` 会把线上 `version` 与本地仓库版本比对。
 
 数据库不可用时 `503` + `{"database": "unavailable"}`。
 

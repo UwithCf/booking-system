@@ -3,14 +3,14 @@
 [![GitHub](https://img.shields.io/badge/GitHub-UwithCf%2Fbooking--system-181717?logo=github)](https://github.com/UwithCf/booking-system)
 [![Gitee](https://img.shields.io/badge/Gitee-shi--yuanxiang%2Fbooking--system-C71D23?logo=gitee)](https://gitee.com/shi-yuanxiang/booking-system)
 [![CI](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml/badge.svg)](https://github.com/UwithCf/booking-system/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12%20%7C%203.13-blue)](.github/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue)](.github/workflows/ci.yml)
 
 > CI 徽章是**真实**的：它直接读 GitHub Actions 的运行结果，不是手写图片。
 > 测试或 lint 挂了徽章自己变红。所以这里不放「tests 40 passed」这类
 > 写死数字的徽章 —— 测试数每加一个就得手动改，很快就变成谎报。
 > 当前真实数量看 CI 页面，或本地跑 `python -m pytest`。
 
-一个**真的能用**的校园预约系统。Flask + SQLite，零外部依赖，可在
+一个**真的能用**的校园预约系统。Flask + SQLite，除 Flask 外无其他运行时依赖，可在
 PythonAnywhere 免费额度内运行。
 
 - GitHub 仓库：<https://github.com/UwithCf/booking-system>
@@ -213,11 +213,13 @@ SQLite 3.49.1 / Flask 3.1.3，Flask 开发服务器（`threaded=True`）。每�
 ## 部署
 
 见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。推荐 PythonAnywhere 免费版（WSGI + 持久磁盘）。
-Render 免费实例不需要绑卡，但它的磁盘是临时的，SQLite 文件活不过一次重启，
-所以本项目用不了；Serverless 平台同理。一句话判据：**下次重启后数据还要不要**。
+截至 2026-12 官方说明 Render 免费 Web Service 不需要绑卡（以控制台实际页面为准），
+但它的磁盘是临时的，SQLite 文件活不过一次重启，所以本项目用不了；Serverless 平台同理。一句话判据：**下次重启后数据还要不要**。
 
 **已验证上线**：<https://UwithCf.pythonanywhere.com>，2026-12-10 在真实免费号
-上从零跑通，Python 3.13.1 + Flask 3.1.3，Let's Encrypt 自动续期。
+上从零跑通（当时实测 Python 3.13.1 + Flask 3.1.3，Let's Encrypt 自动续期）。
+复核日期 2026-12-15：线上 `/health` 当时仍返回 **1.0.0**，当前仓库已是 **1.1.0**；
+仓库更新后需在平台 pull 并 Reload 才会生效，部署版本以 `/health` 实际返回为准。
 部署完跑 `python tools/pa_check.py --base https://你的域名` 做 26 项端到端自检
 （探活、房间、中文编码往返、注册登录、预约、重复预约被拒、取消、越权、安全头）。
 
@@ -256,7 +258,7 @@ tools/
   mutation_check.py  变异测试
   load_test.py       HTTP 压测
   e2e_check.py       端到端检查（自带服务器和临时库）
-  demo_data.py       演示数据库（造预约记录，供截图与人工验收）
+demo_data.py       演示数据库（造预约记录，供截图与人工验收；含公开演示口令，严禁当线上库）
   screenshot.py      自动抓 README 截图（Edge DevTools 协议）
   repo_meta.py       同步 GitHub 仓库的 description / topics
 docs/
@@ -423,7 +425,7 @@ XSS 面。配套测试盯两件事，一是有没有这条头，二是有没有�
 1. **超时释放依赖定时任务**，而 PythonAnywhere **2026-01-15 之后注册的免费号
    没有定时任务**（这项已划入付费档）。免费号只能靠后台的「立刻释放超时预约」
    按钮手动触发，名额会一直占到有人点它为止；想自动化得用老免费号、付费版或
-   自己的 VPS。
+   自己的 VPS。（平台政策截至 2026-12 核实，以 PythonAnywhere 最新说明为准。）
 2. **单机 SQLite**，不能水平扩展。换 PostgreSQL 需要改 `app/db.py` 的连接层。
 3. **注册无验证码**，注册接口理论上可被脚本刷。登录已经有 5 次/15 分钟的
    节流，但注册本身没有频率限制；真有滥用再加 IP 限流或邀请码。
