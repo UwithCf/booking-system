@@ -23,6 +23,10 @@ from app.services import booking as booking_svc  # noqa: E402
 from app.services.auth import register  # noqa: E402
 from scripts.seed import ROOMS  # noqa: E402
 
+# 仅用于本地演示库：每次运行都会先删库重建，跟线上初始化用的
+# scripts/seed.py 没有任何关系。生产环境不存在这个口令。
+DEMO_ADMIN_PASSWORD = "DemoAdmin2026!"
+
 STUDENTS = [
     ("2023010101", "林知遥", "pass12345"),
     ("2023010102", "陈嘉禾", "pass12345"),
@@ -62,7 +66,16 @@ def main() -> int:
         conn.close()
         conn = connect(db_path)
         with conn:
-            register(conn, "admin", "系统管理员", "admin12345", role="admin")
+            # 演示库要立刻能截图，所以不打「必须改密」标记；线上库走 seed.py，
+            # 那里创建的 admin 必须改密后才能用业务接口。
+            register(
+                conn,
+                "admin",
+                "系统管理员",
+                DEMO_ADMIN_PASSWORD,
+                role="admin",
+                must_change_password=False,
+            )
             for no, name, pwd in STUDENTS:
                 register(conn, no, name, pwd)
 
@@ -116,7 +129,7 @@ def main() -> int:
         total = conn.execute("SELECT COUNT(*) c FROM booking").fetchone()["c"]
         print(f"演示库已生成: {db_path}")
         print(f"  房间 {len(rooms) + 1} 个 · 学生 {len(STUDENTS)} 名 · 预约 {total} 条")
-        print("  管理员 admin / admin12345 · 学生 2023010101 / pass12345")
+        print(f"  管理员 admin / {DEMO_ADMIN_PASSWORD} · 学生 2023010101 / pass12345")
     finally:
         conn.close()
     return 0

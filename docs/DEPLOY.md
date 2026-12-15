@@ -69,7 +69,10 @@
    python scripts/seed.py
    ```
 
-   这会建表、插入示例房间、创建管理员 `admin / admin12345`。
+    这会建表、插入示例房间，并创建管理员 `admin`。初始密码不再写死：
+    脚本随机生成 24 位强密码并**只打印一次**（也可用环境变量
+    `BOOKING_ADMIN_PASSWORD` 显式指定），把打印出来的密码存到密码管理器。
+    该管理员首次登录会被强制要求改密。
 
    > **实测**：脚本会打印「库结构已是最新」「房间: 新增 4 个」「管理员已创建」。
    > 在 PythonAnywhere 的网页控制台里中文会显示成 `æ°æ®åº` 这样的乱码，
@@ -121,7 +124,7 @@
 
    | 变量 | 值 | 说明 |
    |---|---|---|
-   | `BOOKING_SECRET` | 一串随机字符 | 会话签名密钥。**必须设置**，否则每次重启都会让所有人掉线 |
+    | `BOOKING_SECRET` | 一串随机字符 | 会话签名密钥。**必须设置**，否则应用直接拒绝启动（多 worker 随机密钥会让会话随机掉线） |
    | `BOOKING_DB` | `/home/你的用户名/booking-system/instance/booking.sqlite3` | 数据库绝对路径 |
    | `BOOKING_COOKIE_SECURE` | `1` | HTTPS 下必须为 1，否则 cookie 有被劫持风险 |
    | `BOOKING_CORS` | 留空 | 只有需要从别的域名调接口时才填，多个用逗号分隔。正常部署前后端同源，**留空** |
@@ -135,8 +138,10 @@
    > **实测**：第 6 步的 WSGI 文件里已经用 `os.environ.setdefault()` 兜了
    > `BOOKING_DB` 与 `BOOKING_COOKIE_SECURE` 两项，所以这两项**不填也能跑**
    > （线上验证过）。`BOOKING_SECRET` 没有兜底值，**必须在这里填**：不填的话
-   > 应用每次重新加载都会换一个随机密钥，已登录的人全部掉线，管理员改的
-   > 密码也会因为 `token_version` 会话失效而看起来「没生效」。
+    > 应用每次重新加载都会换一个随机密钥，已登录的人全部掉线，管理员改的
+    > 密码也会因为 `token_version` 会话失效而看起来「没生效」。
+    > 现在未设置 `BOOKING_SECRET` 时会直接抛出清晰错误、应用启动失败
+    > （不再静默降级），所以上线时少了这一项立刻就能发现。
 
 8. **Reload**，然后访问 `https://你的用户名.pythonanywhere.com`。
 
@@ -157,18 +162,19 @@
    `Invoke-RestMethod` 会按 Latin-1 解 JSON，把正常的 `部署自检` 显示成
    `é¨ç½²èªæ£`，看起来像服务端存坏了，其实没坏。
 
-9. **立刻修改管理员密码**：登录 `admin / admin12345` 后调用改密接口，或用
-   下方「安全清单」里的方式。
+9. **首次登录立即修改管理员密码**：用第 4 步打印出来的初始密码登录，
+   页面会只显示「修改密码」卡片；改完后即可使用全部功能。
 
    ```bash
-   # 先登录拿 cookie，再改密（改密会把 token_version 加一，旧会话全部失效）
-   curl -c c.txt -X POST https://你的用户名.pythonanywhere.com/api/login \
-        -H 'Content-Type: application/json' \
-        -d '{"student_no":"admin","password":"admin12345"}'
-   curl -b c.txt -X POST https://你的用户名.pythonanywhere.com/api/password \
-        -H 'Content-Type: application/json' \
-        -d '{"old_password":"admin12345","new_password":"换成你自己的强密码"}'
-   ```
+    # 把 <初始密码> 换成 seed.py 打印的那一串（或 BOOKING_ADMIN_PASSWORD 的值）
+    # 先登录拿 cookie，再改密（改密会把 token_version 加一，旧会话全部失效）
+    curl -c c.txt -X POST https://你的用户名.pythonanywhere.com/api/login \
+         -H 'Content-Type: application/json' \
+         -d '{"student_no":"admin","password":"<初始密码>"}'
+    curl -b c.txt -X POST https://你的用户名.pythonanywhere.com/api/password \
+         -H 'Content-Type: application/json' \
+         -d '{"old_password":"<初始密码>","new_password":"换成你自己的强密码"}'
+    ```
 
    > **实测**：改完之后用旧密码登录必须返回 **401**，用新密码返回 200 且
    > `is_admin` 为 true。只改库不验证这一步，很容易出现「以为改了、其实连的
@@ -290,7 +296,7 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 
 - [ ] `BOOKING_SECRET` 已设为随机值，且没有提交到代码仓库
 - [ ] `BOOKING_COOKIE_SECURE=1`（HTTPS 环境下）
-- [ ] 管理员密码已从默认的 `admin12345` 改掉
+- [ ] 管理员初始密码已改掉（新建库用 seed 打印的随机密码；老库仍在用 `admin12345` 的账号会被自动标记，登录后必须改密）
 - [ ] `instance/` 目录不在 Web 可访问路径下（Flask 默认已隔离）
 - [ ] 数据库文件权限为 600（`chmod 600 instance/booking.sqlite3`）
 - [ ] 已确认 `.gitignore` 排除了 `instance/`，数据库不会进仓库
@@ -310,18 +316,23 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 > `Content-Security-Policy`）与 `force_https` 的 302 跳转，都是站点起来之后
 > 直接 `curl -I` 确认的，不是照着代码抄的清单。
 
-### 关于登录节流为什么按学号、不按 IP
+### 登录节流：学号 + IP 双维度
 
-节流维度是**学号**（`login_attempt.student_no`），不是 IP。理由有两个：
+现在两个维度**同时**计数，任一超过阈值就拦住：
 
-1. 学号在库里是唯一键，伪造不了；IP 在不信任代理头时只能退化成
-   `request.remote_addr`，而一旦有人照着 `X-Forwarded-For: 1.2.3.4` 改一行
-   头，就等于每次换一个身份继续爆破。
-2. 校园网大量用户共用一个出口 NAT，按 IP 计数会让「隔壁宿舍输错三次密码，
-   你被一起锁住」——这种误伤比攻击本身更常发生。
+| 维度 | 阈值 | 防的是什么 |
+|---|---|---|
+| 学号 | 5 次 / 15 分钟 | 拿一个学号猛试密码 |
+| IP | 20 次 / 15 分钟 | 同一个 IP 换很多学号爆破 |
 
-代价是「同一个人换个学号继续试」不受限；真要挡这个得加验证码，而不是
-继续堆 IP 黑名单。
+IP 阈值刻意比学号宽松（20 vs 5）：校园网/NAT 下很多人共用一个出口 IP，
+太严会把无辜同学一起锁住。两个维度一起用，才能同时挡住「一个 IP 打多个
+学号」和「多个 IP 打一个学号」这两种方向相反的攻击。
+
+来源 IP 默认只取 `request.remote_addr`，**不读** `X-Forwarded-For`：那个头
+客户端可以随便写，照着它计数等于让攻击者每次换个假 IP 就绕过限制。只有
+站点确实部署在**可信反向代理**后、代理会覆盖这个头时，才由运维显式设置
+`BOOKING_TRUST_X_FORWARDED_FOR=1`，此时取最左侧的原始 IP。
 
 ### 升级已有部署时
 
@@ -332,6 +343,18 @@ python tools/mutation_check.py     # 验证并发测试是否真的有效
 
 升级前的旧会话不会失效（`token_version` 新列默认 0，老 cookie 里没有这个
 字段也按 0 处理），所以不会把在线用户集体踢下线。
+
+本次升级还多两件事，都不需要人工干预：
+
+1. 新列 `user.must_change_password`、`login_attempt.ip` 由 v4/v5 迁移自动补齐，
+   老记录的 `ip` 为 NULL，不参与 IP 计数，不会在升级瞬间误伤任何人。
+2. `init_db()` 会按 hash 识别**仍然使用旧默认口令 `admin12345` 的管理员**，
+   给他们打上「必须改密」标记。这些账号登录照常成功，只是会被引导去改密；
+   已经改过密码的管理员完全无感。若线上管理员仍依赖自动化脚本用旧口令调用
+   业务接口，请先改脚本里的密码再重启。
+
+从旧默认口令迁移的完整步骤：正常 reload 应用 → 用 `admin / admin12345` 登录
+（会被强制带到改密页）→ 设置新强密码 → 更新任何保存了旧口令的脚本。
 
 ---
 

@@ -140,6 +140,45 @@ def _m003_booking_admin_indexes(conn: sqlite3.Connection) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 迁移 4：user.must_change_password（首次登录强制改密）
+# ---------------------------------------------------------------------------
+
+
+def _m004_user_must_change_password(conn: sqlite3.Connection) -> bool:
+    """加「必须改密」标记。
+
+    默认 0 是关键：线上已经改过密码的管理员、以及所有学生账号，
+    升级后完全不受影响，不会被拦到改密页。只有新 seed 出来的管理员
+    才会在建号时显式置 1。
+    """
+    return _add_column(
+        conn,
+        "user",
+        "must_change_password",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1))",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 迁移 5：login_attempt.ip（登录节流增加 IP 维度）
+# ---------------------------------------------------------------------------
+
+
+def _m005_login_attempt_ip(conn: sqlite3.Connection) -> bool:
+    """给登录失败记录补上来源 IP 和它的索引。
+
+    `ip` 允许为 NULL，老记录自动是 NULL，计数时自然被排除 —— 老库的
+    历史失败不会在升级瞬间把某个 IP 误判成爆破。
+    """
+    added = _add_column(conn, "login_attempt", "ip", "TEXT")
+    created = False
+    if "idx_login_attempt_ip" not in _indexes(conn):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_login_attempt_ip ON login_attempt (ip, at)")
+        created = True
+    return added or created
+
+
+# ---------------------------------------------------------------------------
 # 注册表
 # ---------------------------------------------------------------------------
 
@@ -147,6 +186,10 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "user.token_version：改密后让其它设备的旧会话失效", _m001_user_token_version),
     Migration(2, "login_attempt 表：登录失败节流（跨进程共享）", _m002_login_attempt),
     Migration(3, "booking(day, status) 索引：管理端按日期查询", _m003_booking_admin_indexes),
+    Migration(
+        4, "user.must_change_password：新管理员首次登录强制改密", _m004_user_must_change_password
+    ),
+    Migration(5, "login_attempt.ip：登录节流增加 IP 维度", _m005_login_attempt_ip),
 )
 
 # 迁移列表的顺序即版本顺序，取最后一条即最新版本。

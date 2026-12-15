@@ -1,15 +1,24 @@
 """初始化数据库并写入示例数据。
 
 用法：
-    python scripts/seed.py              # 建表 + 示例房间 + 管理员账号
-    python scripts/seed.py --no-admin   # 不建管理员
+    python scripts/seed.py                              # 建表 + 示例房间 + 管理员（随机初始密码）
+    BOOKING_ADMIN_PASSWORD=强密码 python scripts/seed.py  # 用环境变量显式指定初始密码
+    python scripts/seed.py --no-admin                   # 不建管理员
 
-管理员默认账号 admin / admin12345，**上线后必须立刻改密码**。
+管理员账号 admin 的初始密码不再写死在代码/文档里：要么由
+`BOOKING_ADMIN_PASSWORD` 显式给出，要么随机生成 24 位并**只打印一次**。
+新建的管理员带「首次登录必须改密」标记。
+
+老库升级：不需要重建管理员。`init_db()` 会自动把密码 hash 仍是旧默认值
+`admin12345` 的管理员打上「必须改密」标记；已经改过密码的账号不受影响。
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import secrets
+import string
 import sys
 from pathlib import Path
 
@@ -29,6 +38,15 @@ ROOMS = [
     ("B201 研讨间", "二教", 1, "study", 9, 21, "需整间预约"),
     ("实验楼 302", "实验楼", 1, "lab", 8, 18, "需穿实验服"),
 ]
+
+
+def _initial_admin_password() -> tuple[str, str]:
+    """返回 (初始密码, 来源说明)。绝不返回代码里写死的默认值。"""
+    provided = os.environ.get("BOOKING_ADMIN_PASSWORD")
+    if provided:
+        return provided, "由环境变量 BOOKING_ADMIN_PASSWORD 指定"
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(24)), "随机生成，仅本次打印"
 
 
 def main() -> int:
@@ -69,14 +87,23 @@ def main() -> int:
             if exists:
                 print("管理员已存在，跳过创建")
             else:
+                password, source = _initial_admin_password()
                 try:
-                    register(conn, "admin", "系统管理员", "admin12345", role="admin")
-                    print("管理员已创建: 学号 admin / 密码 admin12345")
+                    register(
+                        conn,
+                        "admin",
+                        "系统管理员",
+                        password,
+                        role="admin",
+                        must_change_password=True,
+                    )
+                    print("管理员已创建: 学号 admin")
+                    print(f"  初始密码: {password}（{source}）")
                     # 不要在这里用 ⚠ 之类的符号：中文 Windows 控制台默认是
                     # GBK 编码，打印非 GBK 字符会抛 UnicodeEncodeError，
                     # 让脚本在「已经建好管理员」之后以失败退出，
                     # 使用者会误以为整个初始化失败了。
-                    print("  [注意] 上线后请立即修改这个密码")
+                    print("  [注意] 该密码不再出现在文档里；首次登录会强制要求修改")
                 except AuthError as exc:
                     print(f"创建管理员失败: {exc.message}")
     finally:

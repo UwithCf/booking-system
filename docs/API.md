@@ -32,7 +32,7 @@
 | 201 | 创建成功 | — |
 | 400 | 这次请求的输入不对 | `bad_request`、`bad_day`、`past_day`、`too_far`、`past_period`、`too_early`、`too_late`、`weak_password`、`old_password_wrong` |
 | 401 | 没登录 / 凭据不对 | `login_required`、`bad_credentials` |
-| 403 | 登录了但没权限 | `forbidden` |
+| 403 | 登录了但没权限 / 需要先改初始密码 | `forbidden`、`password_change_required` |
 | 404 | 目标不存在 | `not_found`、`room_not_found`、`no_such_slot`、`http_404` |
 | 405 | 请求方法不允许 | `http_405` |
 | 409 | 当前状态不允许这个操作 | `slot_full`、`slot_closed`、`duplicate_period`、`not_cancellable`、`cancel_too_late`、`not_checkinable`、`already_checked_in`、`room_name_taken`、`student_no_taken`、`code_exhausted` |
@@ -49,6 +49,11 @@
 **`old_password_wrong` 是 400 不是 401**，这是刻意的。用户在改密码表单里
 打错一个原密码，如果用 401，前端会当成「登录失效」跳转到登录页——人明明
 还登录着，一转眼被踢出去，体验极差。
+
+**`password_change_required` 是 403**：新建的管理员拿的是一次性随机密码，
+登录成功但业务接口全部返回这个码，只有 `/api/password`（改密）、`/api/me`
+（查当前用户）和 `/api/logout` 放行。前端收到后把界面切到改密表单；改密
+成功后标记自动清除，无需重新登录。
 
 ---
 

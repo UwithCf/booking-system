@@ -36,6 +36,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from tools.demo_data import DEMO_ADMIN_PASSWORD  # noqa: E402
+
 
 def find_edge() -> str:
     for path in EDGE_CANDIDATES:
@@ -243,7 +245,7 @@ async def main_async(base: str, out: Path) -> int:
             print("4/4 管理端")
             await page.eval("api('/api/logout', {method: 'POST'}).catch(() => {})")
             await asyncio.sleep(0.5)
-            await page.login(base, "admin", "admin12345")
+            await page.login(base, "admin", DEMO_ADMIN_PASSWORD)
             await page.wait_js(
                 "document.querySelectorAll('#admin-rooms .admin-room').length > 0",
                 timeout=25,

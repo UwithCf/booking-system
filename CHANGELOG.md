@@ -5,6 +5,34 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
+### 安全加固（P0）
+
+- **删除公开可用的默认管理员口令**：旧版 `scripts/seed.py` 与 README/DEPLOY 都写着
+  `admin / admin12345`，线上若按文档初始化又没立刻改密，任何人都能拿到管理员权限。
+  现在 seed 只用 `BOOKING_ADMIN_PASSWORD` 显式指定的密码，或随机生成 24 位并**只打印一次**；
+  新管理员带 `must_change_password` 标记，登录后被拦在改密表单，改完自动放行并踢掉旧会话。
+  老库不用重建：`init_db()` 按 hash 识别仍用旧口令的管理员并打标记，已改密的账号完全无感；
+  同时禁止把新密码再改回这个已知泄露值。前端不再提示默认口令。
+- **生产密钥 fail-fast**：`create_app` 以前用 `BOOKING_SECRET or secrets.token_hex(32)` 兜底，
+  多 worker 部署时各进程密钥不同，用户会随机掉登录且启动毫无报错。现在生产缺配置直接抛
+  `RuntimeError`，只有 TESTING/DEBUG/`FLASK_ENV=development` 才保留临时随机密钥；
+  仓库自带的 `run.py` 显式标记开发环境，本地开发体验不变。
+- **登录节流增加 IP 维度**：旧版只按学号计数，别人拿你的学号连续输错就能把你锁 15 分钟。
+  现在学号（5 次）与 IP（20 次）双维度同时生效、先超阈值者拦住；IP 默认只取
+  `request.remote_addr`，`X-Forwarded-For` 可信与否由运维显式开关控制，避免伪造头绕过计数。
+
+### 验证
+
+- 测试 153 → 180；app 覆盖率 902 stmts / 222 branch → **960 stmts / 244 branch**，
+  行与分支仍为 100%。CI 并发测试三轮全绿，端到端 81 项全通过。
+
+### 部署注意
+
+- 线上若还没配 `BOOKING_SECRET`，新版本启动会明确报错；必须先配好再 reload。
+- 线上若管理员仍是旧口令，reload 后首次登录会被引导改密，不需要改数据库。
+
 ### 部署上线（首次真实部署）
 
 - **已在真实的 PythonAnywhere 免费号上从零跑通**，线上地址

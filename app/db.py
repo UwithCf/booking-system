@@ -89,14 +89,20 @@ def init_db(db_path: str | Path) -> list[str]:
     这个函数以前只执行 `schema.sql`，而 `CREATE TABLE IF NOT EXISTS`
     对已存在的表完全不起作用 —— 给表加一列之后，老库永远不会有那一列，
     只有全新部署的人测不出来。见 `app/migrations.py` 的模块 docstring。
+
+     结构迁移之后还会做一次**数据**迁移：把仍然使用旧默认口令
+     `admin12345` 的管理员标记为「必须改密」。只按 hash 匹配，已经改过
+     密码的账号完全不受影响，所以老库升级不会打断现有管理员登录。
     """
     from . import migrations
+    from .services import auth as auth_svc
 
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         applied = migrations.apply(conn)
+        auth_svc.flag_legacy_default_admins(conn)
         conn.commit()
     finally:
         conn.close()

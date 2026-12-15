@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import sqlite3
 from datetime import date, timedelta
 from urllib.parse import quote
@@ -34,6 +35,21 @@ bp = Blueprint("api", __name__)
 
 def _json_body() -> dict:
     return request.get_json(silent=True) or {}
+
+
+def _client_ip() -> str | None:
+    """取登录来源 IP。
+
+    默认只信 `request.remote_addr`：`X-Forwarded-For` 是客户端随便可写的头，
+    直接拿来当节流依据，攻击者每次请求换个值就能绕过 IP 计数。只有站点
+    确实部署在**可信反向代理**后（代理会覆盖/追加这个头）时，才由运维
+    显式设 `BOOKING_TRUST_X_FORWARDED_FOR=1` 开启，并取最左侧的原始 IP。
+    """
+    if os.environ.get("BOOKING_TRUST_X_FORWARDED_FOR") == "1":
+        return (request.headers.get("X-Forwarded-For") or "").split(",")[
+            0
+        ].strip() or request.remote_addr
+    return request.remote_addr
 
 
 def _as_int(value, label: str, *, minimum: int, maximum: int) -> int:
@@ -90,7 +106,12 @@ def register():
 @bp.post("/login")
 def login():
     body = _json_body()
-    user = auth_svc.authenticate(get_db(), body.get("student_no", ""), body.get("password", ""))
+    user = auth_svc.authenticate(
+        get_db(),
+        body.get("student_no", ""),
+        body.get("password", ""),
+        ip=_client_ip(),
+    )
     # 登录成功后换发会话，防止会话固定攻击；同时写入会话版本号供后续比对。
     start_session(user)
     return _ok(user_payload(user))
@@ -109,7 +130,7 @@ def me():
 
 
 @bp.post("/password")
-@login_required
+@login_required(allow_must_change=True)
 def change_password():
     """改密码。
 

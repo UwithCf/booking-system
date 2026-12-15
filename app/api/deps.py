@@ -39,14 +39,41 @@ def current_user() -> User | None:
     return user
 
 
-def login_required(view):
-    @functools.wraps(view)
-    def wrapped(*args, **kwargs):
-        if current_user() is None:
-            return jsonify({"ok": False, "code": "login_required", "error": "请先登录"}), 401
-        return view(*args, **kwargs)
+def _password_change_required():
+    return (
+        jsonify(
+            {
+                "ok": False,
+                "code": "password_change_required",
+                "error": "请先修改初始密码",
+            }
+        ),
+        403,
+    )
 
-    return wrapped
+
+def login_required(view=None, *, allow_must_change: bool = False):
+    """要求已登录；带「必须改密」标记的用户只能访问放行的接口。
+
+    `allow_must_change=True` 只给改密接口本身用（以及查当前用户/登出），
+    否则用户会卡在「要改密 → 所有接口都 403」的死循环里。
+    """
+
+    def decorator(view_func):
+        @functools.wraps(view_func)
+        def wrapped(*args, **kwargs):
+            user = current_user()
+            if user is None:
+                return jsonify({"ok": False, "code": "login_required", "error": "请先登录"}), 401
+            if user.must_change_password and not allow_must_change:
+                return _password_change_required()
+            return view_func(*args, **kwargs)
+
+        return wrapped
+
+    if view is None:
+        return decorator
+    return decorator(view)
 
 
 def admin_required(view):
@@ -57,6 +84,8 @@ def admin_required(view):
             return jsonify({"ok": False, "code": "login_required", "error": "请先登录"}), 401
         if not user.is_admin:
             return jsonify({"ok": False, "code": "forbidden", "error": "需要管理员权限"}), 403
+        if user.must_change_password:
+            return _password_change_required()
         return view(*args, **kwargs)
 
     return wrapped
@@ -69,6 +98,7 @@ def user_payload(user: User) -> dict:
         "name": user.name,
         "role": user.role,
         "is_admin": user.is_admin,
+        "must_change_password": user.must_change_password,
     }
 
 

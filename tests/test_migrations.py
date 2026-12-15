@@ -125,17 +125,24 @@ def test_old_database_is_upgraded(tmp_path):
 
     # 只有「给已有表加列」必须靠迁移 —— `init_db()` 先跑 schema.sql，而
     # 建表脚本里的 CREATE TABLE / CREATE INDEX IF NOT EXISTS 对老库同样
-    # 生效，所以 login_attempt 表和 idx_booking_day_status 索引在那一步就
-    # 已经建好了。这里如实断言只有一条迁移真的改了结构，而不是假装三条
-    # 都跑了；假装的话，真把某条迁移改成空操作也测不出来。
-    assert len(applied) == 1, applied
+    # 生效，所以 login_attempt 表（含 ip 列与索引）和 v3 的索引在那一步就
+    # 已经建好了。真正需要补的只有 user 表上的两列，所以是 v1 和 v4。
+    assert len(applied) == 2, applied
     assert applied[0].startswith("v1 "), applied
     assert "token_version" in applied[0]
+    assert applied[1].startswith("v4 "), applied
+    assert "must_change_password" in applied[1]
 
     conn = connect(path)
     try:
         columns = {row[1] for row in conn.execute('PRAGMA table_info("user")').fetchall()}
         assert "token_version" in columns
+        assert "must_change_password" in columns
+
+        attempt_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(login_attempt)").fetchall()
+        }
+        assert "ip" in attempt_columns
 
         tables = {
             row[0]
@@ -147,11 +154,14 @@ def test_old_database_is_upgraded(tmp_path):
 
         # 老用户还在，且新列的默认值填对了
         row = conn.execute(
-            'SELECT student_no, name, token_version FROM "user" WHERE student_no = ?',
+            'SELECT student_no, name, token_version, must_change_password FROM "user" '
+            "WHERE student_no = ?",
             ("2019001",),
         ).fetchone()
         assert row["name"] == "老用户"
         assert row["token_version"] == 0
+        # 老账号默认不需要强制改密，升级不能把人拦在改密页
+        assert row["must_change_password"] == 0
     finally:
         conn.close()
 
@@ -290,5 +300,6 @@ def test_indexes_exist_after_upgrade(tmp_path):
         }
         assert "idx_booking_day_status" in names
         assert "idx_login_attempt" in names
+        assert "idx_login_attempt_ip" in names
     finally:
         conn.close()

@@ -36,6 +36,12 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+# seed.py 不再写死 admin12345：e2e 用环境变量指定一个已知初始密码，
+# 登录后立即改掉，才能验证真实的「首次登录强制改密」路径。
+INITIAL_ADMIN_PASSWORD = "e2e-initial-password-123"
+FIRST_CHANGE_PASSWORD = "newpass12345"
+SECOND_CHANGE_PASSWORD = "newpass12345x"
+
 
 def _free_port() -> int:
     """向系统要一个当前空闲的端口。
@@ -60,6 +66,7 @@ class Server:
             "PYTHONIOENCODING": "utf-8",
             "BOOKING_DB": str(self.db_path),
             "BOOKING_SECRET": "e2e-fixed-secret-not-for-production",
+            "BOOKING_ADMIN_PASSWORD": INITIAL_ADMIN_PASSWORD,
             "PORT": str(self.port),
             "HOST": "127.0.0.1",
         }
@@ -150,8 +157,28 @@ def _run(db_path: Path, check) -> None:
                 return exc.code, json.loads(exc.read().decode("utf-8"))
 
         print("[1] 管理员登录")
-        st, body = call("POST", "/api/login", {"student_no": "admin", "password": "admin12345"})
-        check(st == 200 and body["data"]["is_admin"], f"登录 status={st}")
+        st, body = call(
+            "POST", "/api/login", {"student_no": "admin", "password": INITIAL_ADMIN_PASSWORD}
+        )
+        check(
+            st == 200 and body["data"]["is_admin"] and body["data"]["must_change_password"] is True,
+            f"登录 status={st}，首次改密标记={body.get('data', {}).get('must_change_password')}",
+        )
+
+        print("[1b] 首次登录必须改密后才能用业务接口")
+        st, _ = call("GET", "/api/admin/rooms")
+        check(st == 403, f"改密前管理端 -> {st}")
+        st, body = call(
+            "POST",
+            "/api/password",
+            {"old_password": INITIAL_ADMIN_PASSWORD, "new_password": FIRST_CHANGE_PASSWORD},
+        )
+        check(st == 200, f"首次改密 status={st}")
+        st, body = call("GET", "/api/me")
+        check(
+            st == 200 and body["data"]["must_change_password"] is False,
+            f"改密后标记已清除 -> {st}",
+        )
 
         print("[2] 房间列表（管理端含停用）")
         st, body = call("GET", "/api/admin/rooms")
@@ -258,7 +285,7 @@ def _run(db_path: Path, check) -> None:
         st, _ = call(
             "POST",
             "/api/password",
-            {"old_password": "admin12345", "new_password": "newpass12345"},
+            {"old_password": FIRST_CHANGE_PASSWORD, "new_password": SECOND_CHANGE_PASSWORD},
         )
         check(st == 200, f"改密 status={st}")
 
@@ -278,7 +305,7 @@ def _run(db_path: Path, check) -> None:
         st, body = call(
             "POST",
             "/api/password",
-            {"old_password": "newpass12345", "new_password": "short"},
+            {"old_password": SECOND_CHANGE_PASSWORD, "new_password": "short"},
         )
         check(st == 400 and body["code"] == "weak_password", f"新密码过短 -> {st}")
 
@@ -286,7 +313,7 @@ def _run(db_path: Path, check) -> None:
         st, _ = call(
             "POST",
             "/api/login",
-            {"student_no": "admin", "password": "newpass12345"},
+            {"student_no": "admin", "password": SECOND_CHANGE_PASSWORD},
             op=fresh,
         )
         check(st == 200, f"用新密码登录 -> {st}")

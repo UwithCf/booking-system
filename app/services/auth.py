@@ -28,6 +28,22 @@
 只限制**失败**次数，登录成功就把该学号的失败记录清掉，正常用户完全感觉
 不到。记录放数据库而不是进程内存，因为 PythonAnywhere 是多 worker 部署，
 每个进程各记各的话，轮流打不同进程就绕开了限制。
+
+除了学号维度，还按来源 IP 记一份。两个维度**同时**生效、先超阈值者拦住：
+
+- 学号维度（5 次）挡「拿一个学号猛试密码」；
+- IP 维度（20 次，阈值更高）挡「同一个 IP 换很多学号爆破」。
+
+IP 取 `request.remote_addr`，默认**不信** `X-Forwarded-For`（客户端可以
+随便伪造这个头）；只有部署在可信反向代理后并显式打开开关时才读它。
+NAT 下多人共用一个 IP，所以 IP 阈值刻意比学号阈值宽松得多。
+
+强制改密（`must_change_password`）
+---------------------------------
+`scripts/seed.py` 新建的管理员拿的是一次性随机密码，建号时打上这个标记。
+带标记的账号登录仍然成功，但业务接口统一返回 403/`password_change_required`，
+只有 `/api/password`、`/api/me`、`/api/logout` 放行；改密成功后标记自动清掉。
+老库里已经改过密码的管理员不会被打标记，升级不打断登录。
 """
 
 from __future__ import annotations
@@ -43,7 +59,13 @@ from ..db import transaction
 # 同一学号在窗口期内允许的失败次数。阈值取 5：正常人手滑两三次不会撞上，
 # 而在线撞库在 5 次/15 分钟的速率下毫无意义。
 MAX_FAILED_ATTEMPTS = 5
+# 同一 IP 的阈值比学号宽松：校园网/NAT 下很多人共用一个出口 IP，
+# 太严会把无辜同学一起锁掉。20 次足以让「换学号爆破」失去意义。
+MAX_FAILED_ATTEMPTS_PER_IP = 20
 ATTEMPT_WINDOW_MINUTES = 15
+# 旧版本 seed 写死在文档和脚本里的默认口令。只用于升级时识别需要强制
+# 改密的老管理员，以及阻止用户把新密码又改回这个已知泄露的值。
+LEGACY_DEFAULT_PASSWORD = "admin12345"
 
 
 class AuthError(Exception):
@@ -60,6 +82,7 @@ class User:
     name: str
     role: str
     token_version: int = 0
+    must_change_password: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -102,11 +125,22 @@ def _recent_failures(conn: sqlite3.Connection, student_no: str, now: datetime) -
     return int(row[0])
 
 
-def _record_failure(conn: sqlite3.Connection, student_no: str, now: datetime) -> None:
+def _recent_failures_by_ip(conn: sqlite3.Connection, ip: str, now: datetime) -> int:
+    since = _stamp(now - timedelta(minutes=ATTEMPT_WINDOW_MINUTES))
+    row = conn.execute(
+        "SELECT COUNT(*) FROM login_attempt WHERE ip = ? AND at >= ?",
+        (ip, since),
+    ).fetchone()
+    return int(row[0])
+
+
+def _record_failure(
+    conn: sqlite3.Connection, student_no: str, now: datetime, ip: str | None = None
+) -> None:
     with transaction(conn):
         conn.execute(
-            "INSERT INTO login_attempt (student_no, at) VALUES (?, ?)",
-            (student_no, _stamp(now)),
+            "INSERT INTO login_attempt (student_no, ip, at) VALUES (?, ?, ?)",
+            (student_no, ip, _stamp(now)),
         )
 
 
@@ -140,6 +174,7 @@ def register(
     password: str,
     *,
     role: str = "student",
+    must_change_password: bool = False,
 ) -> User:
     student_no = _clean_student_no(student_no)
     name = (name or "").strip()
@@ -163,8 +198,9 @@ def register(
         if exists:
             raise AuthError("student_no_taken", "该学号已注册")
         cur = conn.execute(
-            'INSERT INTO "user" (student_no, name, password_hash, role) VALUES (?, ?, ?, ?)',
-            (student_no, name, password_hash, role),
+            'INSERT INTO "user" (student_no, name, password_hash, role, must_change_password) '
+            "VALUES (?, ?, ?, ?, ?)",
+            (student_no, name, password_hash, role, int(must_change_password)),
         )
         return User(
             id=cur.lastrowid,
@@ -172,6 +208,7 @@ def register(
             name=name,
             role=role,
             token_version=0,
+            must_change_password=bool(must_change_password),
         )
 
 
@@ -181,26 +218,33 @@ def authenticate(
     password: str,
     *,
     now: datetime | None = None,
+    ip: str | None = None,
 ) -> User:
     """校验学号密码，成功返回 `User`（含当前 `token_version`）。
 
     连续失败超过阈值时抛 `too_many_attempts`，由 API 层转成 429。
+    `ip` 是可选的来源 IP；提供时同时按 IP 维度计数。
     """
     now = now or _now()
     cleaned = (student_no or "").strip()
 
     # 先看失败次数。注意这里查的是「学号」而不是「用户」：即使学号不存在，
     # 也会被计数，否则攻击者可以用一个不存在的学号无限试探密码复杂度判断
-    # 逻辑。代价是别人可以拿你的学号把你锁一会儿，但窗口只有 15 分钟，
-    # 而且真正被锁住的只是「继续试密码」这个动作 —— 正常登录不受影响。
+    # 逻辑。别人拿你的学号把你锁 15 分钟的风险由 IP 维度兜住：他自己的 IP
+    # 先撞到 20 次上限，就没法继续拿不同学号来刷你的学号。
     if _recent_failures(conn, cleaned, now) >= MAX_FAILED_ATTEMPTS:
         raise AuthError(
             "too_many_attempts",
             f"密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
         )
+    if ip and _recent_failures_by_ip(conn, ip, now) >= MAX_FAILED_ATTEMPTS_PER_IP:
+        raise AuthError(
+            "too_many_attempts",
+            f"此 IP 密码错误次数过多，请 {ATTEMPT_WINDOW_MINUTES} 分钟后再试",
+        )
 
     row = conn.execute(
-        "SELECT id, student_no, name, role, password_hash, token_version "
+        "SELECT id, student_no, name, role, password_hash, token_version, must_change_password "
         'FROM "user" WHERE student_no = ?',
         (cleaned,),
     ).fetchone()
@@ -208,7 +252,7 @@ def authenticate(
     def _reject() -> AuthError:
         # 只有「确实尝试了密码」才算失败并计数。注意不能在这里直接 return，
         # 调用方要拿到异常对象统一抛。
-        _record_failure(conn, cleaned, now)
+        _record_failure(conn, cleaned, now, ip)
         remaining = MAX_FAILED_ATTEMPTS - _recent_failures(conn, cleaned, now)
         if remaining <= 0:
             return AuthError(
@@ -233,12 +277,14 @@ def authenticate(
         name=row["name"],
         role=row["role"],
         token_version=row["token_version"],
+        must_change_password=bool(row["must_change_password"]),
     )
 
 
 def get_user(conn: sqlite3.Connection, user_id: int) -> User | None:
     row = conn.execute(
-        'SELECT id, student_no, name, role, token_version FROM "user" WHERE id = ?',
+        "SELECT id, student_no, name, role, token_version, must_change_password "
+        'FROM "user" WHERE id = ?',
         (user_id,),
     ).fetchone()
     if row is None:
@@ -249,7 +295,32 @@ def get_user(conn: sqlite3.Connection, user_id: int) -> User | None:
         name=row["name"],
         role=row["role"],
         token_version=row["token_version"],
+        must_change_password=bool(row["must_change_password"]),
     )
+
+
+def flag_legacy_default_admins(conn: sqlite3.Connection) -> int:
+    """把仍在使用旧默认口令的管理员标记为「必须改密」，返回标记数量。
+
+    只在 `init_db()` 里调用：按 hash 比对，不动密码本身、不动其它账号。
+    已经改过密码的管理员登录完全不受影响；仍是旧口令的账号登录也照常成功，
+    只是会被引导去改密。老库因此可以平滑升级。
+    """
+    rows = conn.execute(
+        "SELECT id, password_hash FROM \"user\" WHERE role = 'admin' AND must_change_password = 0"
+    ).fetchall()
+    legacy_ids = [
+        row["id"]
+        for row in rows
+        if check_password_hash(row["password_hash"], LEGACY_DEFAULT_PASSWORD)
+    ]
+    if legacy_ids:
+        with transaction(conn):
+            conn.executemany(
+                'UPDATE "user" SET must_change_password = 1 WHERE id = ?',
+                [(user_id,) for user_id in legacy_ids],
+            )
+    return len(legacy_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -281,12 +352,15 @@ def change_password(
         raise AuthError("weak_password", "新密码至少 8 位")
     if new_password == old_password:
         raise AuthError("weak_password", "新密码不能与原密码相同")
+    if new_password == LEGACY_DEFAULT_PASSWORD:
+        raise AuthError("weak_password", "该口令已公开泄露，请换一个")
     # 同 register：哈希在事务外算完再进写事务，避免持锁做 CPU 密集工作。
     new_hash = generate_password_hash(new_password)
     new_version = int(row["token_version"]) + 1
     with transaction(conn):
         conn.execute(
-            'UPDATE "user" SET password_hash = ?, token_version = ? WHERE id = ?',
+            'UPDATE "user" SET password_hash = ?, token_version = ?, must_change_password = 0 '
+            "WHERE id = ?",
             (new_hash, new_version, user_id),
         )
     return new_version

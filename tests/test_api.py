@@ -74,7 +74,13 @@ def test_cors_only_echoes_exact_origin():
     """
     from app import create_app
 
-    app = create_app({"CORS_ORIGIN": "https://allowed.example.com", "AUTO_INIT_DB": False})
+    app = create_app(
+        {
+            "CORS_ORIGIN": "https://allowed.example.com",
+            "AUTO_INIT_DB": False,
+            "TESTING": True,
+        }
+    )
     c = app.test_client()
 
     ok = c.get("/api/rooms", headers={"Origin": "https://allowed.example.com"})
@@ -86,7 +92,7 @@ def test_cors_only_echoes_exact_origin():
     # 没配 CORS 时任何来源都不该拿到这个头
     from app import create_app as mk
 
-    plain = mk({"AUTO_INIT_DB": False}).test_client()
+    plain = mk({"AUTO_INIT_DB": False, "TESTING": True}).test_client()
     none_resp = plain.get("/api/rooms", headers={"Origin": "https://anything.example.com"})
     assert "Access-Control-Allow-Origin" not in none_resp.headers
 

@@ -26,7 +26,10 @@ CREATE TABLE IF NOT EXISTS "user" (
     -- 会话是无状态签名 cookie，没有这一列就没法「改密后踢掉其它设备」。
     -- 默认 0 让升级前签发的旧 cookie（里面没有这个字段）继续可用，
     -- 部署时不会把所有人集体踢下线。详见 app/migrations.py。
-    token_version INTEGER NOT NULL DEFAULT 0
+    token_version INTEGER NOT NULL DEFAULT 0,
+    -- 首次登录强制改密标记。seed 创建的新管理员会带上它；老库/学生账号
+    -- 默认 0，避免升级后把所有人集体拦在改密页。改密成功后由服务端清掉。
+    must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS room (
@@ -105,10 +108,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_booking_user_slot_active
 CREATE TABLE IF NOT EXISTS login_attempt (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     student_no TEXT    NOT NULL,
-    at         TEXT    NOT NULL
+    at         TEXT    NOT NULL,
+    -- 来源 IP。可为空：升级前的老记录没有这一列，老库补齐后值为 NULL。
+    -- 记录 IP 才能识别「同一个 IP 换不同学号爆破」这种模式。
+    ip         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_login_attempt ON login_attempt (student_no, at);
+CREATE INDEX IF NOT EXISTS idx_login_attempt_ip ON login_attempt (ip, at);
 
 -- 运行期配置（不写死在代码里、改了不用重启进程那一类）。
 -- 目前使用两个键：

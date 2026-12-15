@@ -62,10 +62,13 @@
         <div id="my-bookings" class="bookings"></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="password-card">
         <h2>修改密码</h2>
+        <p class="hint hidden" id="must-change-notice">
+          首次登录需要先修改初始密码，完成后即可使用全部功能。
+        </p>
         <p class="hint">
-          管理员用默认密码 <code>admin12345</code> 创建时，请第一时间在这里改掉。
+          首次使用初始化时生成的临时密码登录后，请第一时间在这里改掉。
         </p>
         <form id="password-form" class="form">
           <label>原密码

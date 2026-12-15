@@ -6,6 +6,10 @@ import os
 
 from app import create_app
 
+# 仓库自带的开发入口。显式标记为开发环境，工厂才允许使用临时随机
+# SECRET_KEY；生产请走 app/wsgi.py 并设置 BOOKING_SECRET。
+os.environ.setdefault("FLASK_ENV", "development")
+
 app = create_app()
 
 if __name__ == "__main__":

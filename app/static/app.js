@@ -51,6 +51,11 @@ async function api(method, path, body) {
       err.code = payload.code;
       throw err;
     }
+    // 首次登录强制改密：后端会拦住所有业务接口，这里把界面切到改密卡片。
+    if (payload?.code === 'password_change_required' && state.user) {
+      state.user.must_change_password = true;
+      boot();
+    }
     const err = new Error(msg);
     err.code = payload?.code;
     throw err;
@@ -700,10 +705,13 @@ function bindQuery() {
 function boot() {
   renderUser();
   const loggedIn = Boolean(state.user);
+  const mustChange = loggedIn && Boolean(state.user.must_change_password);
+  document.body.classList.toggle('must-change', mustChange);
+  $('#must-change-notice').classList.toggle('hidden', !mustChange);
   $('#auth-view').classList.toggle('hidden', loggedIn);
   $('#main-view').classList.toggle('hidden', !loggedIn);
   renderAdminVisibility();
-  if (loggedIn) {
+  if (loggedIn && !mustChange) {
     loadDays()
       .then(refresh)
       .then(refreshAdmin)
@@ -767,6 +775,9 @@ function bindForms() {
         new_password: fd.get('new_password'),
       });
       e.target.reset();
+      // 改密成功后标记清除，重新加载面板（后端已把新版本号写回会话）。
+      state.user.must_change_password = false;
+      boot();
       toast('密码已修改', 'ok');
     } catch (err) {
       // 原密码错、新密码太短都在这里显示，不清空输入让用户可以直接改

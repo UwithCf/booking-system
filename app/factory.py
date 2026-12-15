@@ -22,7 +22,7 @@ def create_app(config: dict | None = None) -> Flask:
     app.config.from_mapping(
         # 数据库放在实例目录，PythonAnywhere 上该目录可写
         DATABASE=os.environ.get("BOOKING_DB", str(_default_db_path())),
-        SECRET_KEY=os.environ.get("BOOKING_SECRET") or secrets.token_hex(32),
+        # SECRET_KEY 故意不在这里兜底随机值：见下面的 _resolve_secret_key()。
         # 会话 cookie 安全项。没有 HTTPS 时只能用 Lax，否则本地开发无法登录。
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
@@ -35,6 +35,9 @@ def create_app(config: dict | None = None) -> Flask:
     )
     if config:
         app.config.update(config)
+
+    # 必须在注册蓝图之前定好密钥，否则首次访问 session 时才发现没配。
+    app.config["SECRET_KEY"] = _resolve_secret_key(app)
 
     # 让接口直接返回中文，而不是 `\u5b9e\u9a8c\u697c`。
     # Flask 2.3 之后 `JSON_AS_ASCII` 这个配置项已经不再生效（不报错、
@@ -108,6 +111,40 @@ def _register_security_headers(app: Flask) -> None:
 
 def _default_db_path() -> Path:
     return Path(__file__).resolve().parent.parent / "instance" / "booking.sqlite3"
+
+
+def _resolve_secret_key(app: Flask) -> str:
+    """确定会话签名密钥，生产缺配置时直接报错而不是静默降级。
+
+    优先级：显式传入的 config（测试/特殊部署） > `BOOKING_SECRET` 环境变量
+    > 开发/测试环境的随机临时密钥 > 生产环境抛 `RuntimeError`。
+
+    旧代码无条件 `BOOKING_SECRET or secrets.token_hex(32)`：PythonAnywhere
+    多 worker 部署时，每个进程各自生成一把密钥，用户两次请求落到不同进程
+    就随机掉登录；更糟的是启动毫无报错，排查时根本想不到是密钥的问题。
+    现在只在明确标记为开发/测试的环境里保留随机 fallback。
+    """
+    configured = app.config.get("SECRET_KEY")
+    if configured:
+        return configured
+    from_env = os.environ.get("BOOKING_SECRET")
+    if from_env:
+        return from_env
+    if _is_development(app):
+        return secrets.token_hex(32)
+    raise RuntimeError(
+        "生产环境必须设置环境变量 BOOKING_SECRET（或通过配置显式传入 SECRET_KEY）："
+        "多 worker 部署时随机密钥会让会话随机失效。"
+        "本地开发可设 FLASK_ENV=development，测试可设 TESTING/DEBUG=True 使用临时随机密钥。"
+    )
+
+
+def _is_development(app: Flask) -> bool:
+    return bool(
+        app.config.get("TESTING")
+        or app.config.get("DEBUG")
+        or os.environ.get("FLASK_ENV") == "development"
+    )
 
 
 def _env_flag(name: str, *, default: bool) -> bool:
