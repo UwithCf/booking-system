@@ -17,6 +17,7 @@ PythonAnywhere 免费额度内运行。
 - Gitee 仓库：<https://gitee.com/shi-yuanxiang/booking-system>
 - **在线演示：<https://UwithCf.pythonanywhere.com>**（免费额度部署，
   学生端可直接注册体验；管理员账号不公开，需要看后台请自建）
+- 姊妹项目：[campus-rag](https://github.com/UwithCf/campus-rag) —— 校园知识库 RAG 问答助手（零依赖检索）
 
 ## 界面
 
